@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_notification::NotificationExt;
 
 /// Loopback port the native-messaging host uses to reach a running app.
 pub const IPC_ADDR: &str = "127.0.0.1:47831";
@@ -72,6 +73,23 @@ struct DoneEvent {
     message: String,
 }
 
+#[derive(Clone, Serialize)]
+struct StartedEvent {
+    id: String,
+    name: String,
+    url: String,
+    connections: usize,
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show();
+}
+
 fn next_id(state: &AppState) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -131,6 +149,21 @@ fn spawn_download(
         .map_err(|e| e.to_string())?
         .insert(id.clone(), out_path.clone());
 
+    let file_name = out_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| url.clone());
+    let _ = app.emit(
+        "dl-started",
+        StartedEvent {
+            id: id.clone(),
+            name: file_name.clone(),
+            url: url.clone(),
+            connections: conns,
+        },
+    );
+    notify(&app, "turbo-dl", &format!("Downloading {file_name}"));
+
     // Probe up-front so progress events carry a total size.
     let url_probe = url.clone();
     let probe_total = tauri::async_runtime::spawn(async move {
@@ -187,12 +220,17 @@ fn spawn_download(
         let _ = app2.emit(
             "dl-done",
             DoneEvent {
-                id: id2,
+                id: id2.clone(),
                 ok,
                 cancelled,
-                message,
+                message: message.clone(),
             },
         );
+        if ok {
+            notify(&app2, "turbo-dl", &format!("Download complete: {file_name}"));
+        } else if !cancelled {
+            notify(&app2, "turbo-dl", &format!("Download failed: {file_name}"));
+        }
     });
 
     Ok(id)
@@ -361,6 +399,7 @@ pub fn run() {
     let state = Arc::new(AppState::load());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(state.clone())
         .setup(move |app| {
             spawn_ipc_server(app.handle().clone(), state.clone());

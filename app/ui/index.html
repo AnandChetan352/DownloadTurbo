@@ -54,6 +54,18 @@
   #ext-list { width: 100%; min-height: 90px; font-family: ui-monospace, monospace; font-size: 13px; }
   .save-bar { position: sticky; bottom: 0; padding: 14px 0; background: var(--bg); display: flex; gap: 10px; align-items: center; }
   #save-msg { font-size: 13px; color: var(--green); }
+
+  /* toast */
+  #toasts { position: fixed; top: 16px; right: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 99; }
+  .toast {
+    background: var(--panel); border: 1px solid var(--accent); border-radius: 10px;
+    padding: 12px 16px; font-size: 13px; max-width: 340px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.5); animation: slidein .2s ease-out;
+  }
+  .toast .t-title { font-weight: 600; margin-bottom: 2px; }
+  .toast .t-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .toast.out { opacity: 0; transition: opacity .4s; }
+  @keyframes slidein { from { transform: translateX(30px); opacity: 0; } to { transform: none; opacity: 1; } }
 </style>
 </head>
 <body>
@@ -126,9 +138,19 @@
   </div>
 </div>
 
+<div id="toasts"></div>
+
 <script>
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
+
+function toast(title, sub) {
+  const box = document.createElement("div");
+  box.className = "toast";
+  box.innerHTML = `<div class="t-title">${title}</div>` + (sub ? `<div class="t-sub" title="${sub}">${sub}</div>` : "");
+  el("toasts").appendChild(box);
+  setTimeout(() => { box.classList.add("out"); setTimeout(() => box.remove(), 450); }, 5000);
+}
 
 const downloads = new Map();
 const pausedIds = new Set();
@@ -245,6 +267,11 @@ function finishRow(id, ok, cancelled, message) {
   };
 }
 
+listen("dl-started", (e) => {
+  const p = e.payload;
+  addRow(p.id, p.url, p.connections || 8);
+  toast("Download started", p.name);
+});
 listen("dl-progress", (e) => {
   const d = downloads.get(e.payload.id);
   if (d) updateRow(d, e.payload.downloaded, e.payload.total);
@@ -254,6 +281,8 @@ listen("dl-done", (e) => {
   finishRow(p.id, p.ok, p.cancelled, p.ok ? "" : p.message);
   const d = downloads.get(p.id);
   if (d && p.ok) d.el.querySelector(".prog").textContent = "complete";
+  if (p.ok) toast("Download complete", d ? d.name : "");
+  else if (!p.cancelled) toast("Download failed", p.message || "");
 });
 
 el("add").onclick = async () => {
@@ -261,8 +290,7 @@ el("add").onclick = async () => {
   if (!url) return;
   const connections = parseInt(el("conns").value, 10) || 8;
   try {
-    const id = await invoke("start_download", { url, output: null, connections });
-    addRow(id, url, connections);
+    await invoke("start_download", { url, output: null, connections });
     el("url").value = "";
   } catch (err) { alert("Failed to start: " + err); }
 };
