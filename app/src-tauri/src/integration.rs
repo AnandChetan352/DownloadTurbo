@@ -167,18 +167,33 @@ pub fn install_native_host(app: &tauri::AppHandle) -> Result<InstallReport, Stri
     copy_dir_recursive(&ext_src, &ext_dst).map_err(|e| format!("copy extension: {e}"))?;
 
     let ext_dst = normalize_path(&fs::canonicalize(&ext_dst).map_err(|e| e.to_string())?);
-    let ext_id = chrome_extension_id(&ext_dst);
+
+    // The user may load the extension from EITHER the bundled resource dir
+    // (e.g. Program Files\DownloadTurbo\extension on MSI installs) or the
+    // fixed per-user copy — the ID is path-derived, so allow both.
+    let mut ext_ids: Vec<String> = Vec::new();
+    for dir in [ext_dst.clone(), normalize_path(&fs::canonicalize(&ext_src).unwrap_or_else(|_| ext_src.clone()))] {
+        let id = chrome_extension_id(&dir);
+        if !ext_ids.contains(&id) {
+            ext_ids.push(id);
+        }
+    }
+    let ext_id = ext_ids[0].clone();
 
     // --- Chromium manifest (Chrome/Edge/Brave/Opera/Vivaldi/CocCoc) ---
     let nm_dir = base.join("NativeMessagingHosts");
     fs::create_dir_all(&nm_dir).map_err(|e| e.to_string())?;
     let manifest_path = nm_dir.join("com.downloadturbo.host.json");
+    let origins: Vec<String> = ext_ids
+        .iter()
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
     let manifest = serde_json::json!({
         "name": "com.downloadturbo.host",
         "description": "DownloadTurbo download accelerator helper",
         "path": host.to_string_lossy(),
         "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{ext_id}/")]
+        "allowed_origins": origins
     });
     fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap())
         .map_err(|e| e.to_string())?;
