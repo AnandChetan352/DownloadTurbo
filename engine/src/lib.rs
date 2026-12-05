@@ -94,6 +94,41 @@ fn meta_path(output: &Path) -> PathBuf {
     output.with_file_name(name)
 }
 
+/// HTTP status that retrying will never fix (auth, permission, not found…).
+#[derive(Debug)]
+struct HttpStatusError {
+    code: u16,
+    detail: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail)
+    }
+}
+impl std::error::Error for HttpStatusError {}
+
+/// 4xx statuses worth keeping part files for (rate-limit, timeout); the rest
+/// of 4xx means the URL itself is broken and resume can never succeed.
+fn is_permanent_status(code: u16) -> bool {
+    matches!(code, 400 | 401 | 403 | 404 | 405 | 406 | 410 | 451)
+}
+
+fn error_is_permanent(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<HttpStatusError>()
+            .map(|h| is_permanent_status(h.code))
+            .unwrap_or(false)
+    })
+}
+
+async fn remove_parts(output: &Path, connections: usize) {
+    for i in 0..connections {
+        let _ = fs::remove_file(part_path(output, i)).await;
+    }
+    let _ = fs::remove_file(meta_path(output)).await;
+}
+
 /// Download one byte range [start, end] inclusive into `path`, resuming if the
 /// file already holds a prefix of the expected range.
 async fn download_part(
@@ -142,8 +177,22 @@ async fn download_part(
 
         let status = resp.status();
         if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+            let code = status.as_u16();
+            if is_permanent_status(code) {
+                return Err(HttpStatusError {
+                    code,
+                    detail: format!("part {start}-{end}: server returned {status}"),
+                }
+                .into());
+            }
             if attempt >= MAX_ATTEMPTS {
-                bail!("part {start}-{end}: server returned {status} after {attempt} attempts");
+                return Err(HttpStatusError {
+                    code,
+                    detail: format!(
+                        "part {start}-{end}: server returned {status} after {attempt} attempts"
+                    ),
+                }
+                .into());
             }
             tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
             continue;
@@ -295,16 +344,18 @@ pub async fn download(
     reporter.abort();
 
     if let Some(e) = first_err {
+        if error_is_permanent(&e) {
+            // Broken URL/auth — resume can never succeed, don't leak parts.
+            remove_parts(output, connections).await;
+            return Err(e.context("download failed permanently; temporary files removed"));
+        }
         return Err(e.context("segmented download failed; part files kept for resume"));
     }
 
     assemble(output, connections).await?;
 
     // Clean up part files and meta on success.
-    for i in 0..connections {
-        let _ = fs::remove_file(part_path(output, i)).await;
-    }
-    let _ = fs::remove_file(meta_path(output)).await;
+    remove_parts(output, connections).await;
 
     Ok(())
 }
@@ -312,7 +363,15 @@ pub async fn download(
 /// Concatenate `.tdl-part-*` files into the final output.
 async fn assemble(output: &Path, connections: usize) -> Result<()> {
     let tmp = output.with_extension("tdl-tmp");
-    let mut out = fs::File::create(&tmp).await?;
+    let result = assemble_inner(output, &tmp, connections).await;
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+async fn assemble_inner(output: &Path, tmp: &Path, connections: usize) -> Result<()> {
+    let mut out = fs::File::create(tmp).await?;
     for i in 0..connections {
         let part = part_path(output, i);
         match fs::File::open(&part).await {
@@ -325,7 +384,7 @@ async fn assemble(output: &Path, connections: usize) -> Result<()> {
     }
     out.flush().await?;
     drop(out);
-    fs::rename(&tmp, output).await?;
+    fs::rename(tmp, output).await?;
     Ok(())
 }
 
@@ -338,13 +397,30 @@ async fn download_single(
     on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
+    let tmp = output.with_extension("tdl-tmp");
+    let result =
+        download_single_inner(client, url, output, &tmp, size_hint, on_progress, cancel).await;
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+async fn download_single_inner(
+    client: &Client,
+    url: &str,
+    output: &Path,
+    tmp: &Path,
+    size_hint: u64,
+    on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
     let resp = client.get(url).send().await.context("download request failed")?;
     if !resp.status().is_success() {
         bail!("server returned {}", resp.status());
     }
 
-    let tmp = output.with_extension("tdl-tmp");
-    let mut file = fs::File::create(&tmp).await?;
+    let mut file = fs::File::create(tmp).await?;
     let mut stream = resp.bytes_stream();
     let mut total = 0u64;
     let bar_total = if size_hint == u64::MAX { None } else { Some(size_hint) };

@@ -3,7 +3,7 @@ mod settings;
 
 use settings::Settings;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -337,15 +337,32 @@ async fn install_native_host(app: AppHandle) -> Result<integration::InstallRepor
         .map_err(|e| e.to_string())?
 }
 
+/// Delete `.tdl-part-*`, `.tdl-meta.json`, `.tdl-tmp` siblings of `output`.
+fn cleanup_artifacts(output: &Path) {
+    let Some(dir) = output.parent() else { return };
+    let Some(fname) = output.file_name().map(|s| s.to_string_lossy().to_string()) else { return };
+    let prefix = format!("{fname}.tdl-");
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 #[tauri::command]
 fn remove_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    state
-        .cancels
+    if let Some(out) = state
+        .outputs
         .lock()
         .map_err(|e| e.to_string())?
-        .remove(&id);
+        .remove(&id)
+    {
+        cleanup_artifacts(&out);
+    }
     state
-        .outputs
+        .cancels
         .lock()
         .map_err(|e| e.to_string())?
         .remove(&id);
