@@ -1,3 +1,4 @@
+mod integration;
 mod settings;
 
 use settings::Settings;
@@ -15,6 +16,7 @@ pub const IPC_ADDR: &str = "127.0.0.1:47831";
 
 struct AppState {
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    outputs: Mutex<HashMap<String, PathBuf>>,
     counter: AtomicU64,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
@@ -33,6 +35,7 @@ impl AppState {
         let _ = std::fs::create_dir_all(&dir);
         Self {
             cancels: Mutex::new(HashMap::new()),
+            outputs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             settings: Mutex::new(settings),
             settings_path: path,
@@ -122,6 +125,11 @@ fn spawn_download(
         .lock()
         .map_err(|e| e.to_string())?
         .insert(id.clone(), cancel.clone());
+    state
+        .outputs
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id.clone(), out_path.clone());
 
     // Probe up-front so progress events carry a total size.
     let url_probe = url.clone();
@@ -222,10 +230,46 @@ fn cancel_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), St
     }
 }
 
+/// Pause == stop the transfer but keep `.tdl-part-*` files; resuming is just
+/// starting the same URL+output again, and the engine picks up where it left.
+#[tauri::command]
+fn pause_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    cancel_download(state, id)
+}
+
+#[tauri::command]
+fn reveal_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    let path = state
+        .outputs
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| format!("unknown download id {id}"))?;
+    integration::reveal_in_file_manager(&path)
+}
+
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    integration::reveal_in_file_manager(&PathBuf::from(path))
+}
+
+#[tauri::command]
+async fn install_native_host(app: AppHandle) -> Result<integration::InstallReport, String> {
+    tauri::async_runtime::spawn_blocking(move || integration::install_native_host(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn remove_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     state
         .cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&id);
+    state
+        .outputs
         .lock()
         .map_err(|e| e.to_string())?
         .remove(&id);
@@ -320,6 +364,11 @@ pub fn run() {
         .manage(state.clone())
         .setup(move |app| {
             spawn_ipc_server(app.handle().clone(), state.clone());
+            // Best-effort: register browser integration on first run.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let _ = integration::install_native_host(&handle);
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -327,6 +376,10 @@ pub fn run() {
             save_settings,
             start_download,
             cancel_download,
+            pause_download,
+            reveal_download,
+            reveal_path,
+            install_native_host,
             remove_download
         ])
         .run(tauri::generate_context!())

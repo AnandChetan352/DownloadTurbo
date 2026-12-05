@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "turbo-dl",
   "version": "0.1.0",
-  "identifier": "com.turbodl.app",
+  "identifier": "com.turbodl.desktop",
   "build": {
     "frontendDist": "../ui"
   },
@@ -26,6 +26,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": []
+    "icon": ["icons/icon.ico"],
+    "resources": {
+      "../../extension": "extension/",
+      "../../target/release/turbo-dl-host.exe": "turbo-dl-host.exe"
+    }
   }
 }

@@ -105,6 +105,21 @@
     <div class="hint">0 = capture everything. Filters apply to downloads picked up by the browser extension.</div>
   </div>
 
+  <div class="field">
+    <label>Browser integration</label>
+    <div id="bi-status" class="hint" style="margin-bottom:8px">Not checked yet.</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button id="bi-install" class="ghost" style="color:var(--text)">Install / re-register</button>
+      <button id="bi-open" class="ghost">Open extension folder</button>
+    </div>
+    <div class="hint" style="margin-top:8px">
+      Registers the turbo-dl host with Chrome, Edge, Brave, Opera, Vivaldi and Firefox,
+      and copies the extension to a fixed folder. Chrome/Edge require loading the
+      extension once via <code>chrome://extensions → Developer mode → Load unpacked</code>
+      (ID: <code id="bi-extid">…</code>).
+    </div>
+  </div>
+
   <div class="save-bar">
     <button id="save">Save settings</button>
     <span id="save-msg"></span>
@@ -116,6 +131,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const downloads = new Map();
+const pausedIds = new Set();
 
 function fmtBytes(n) {
   if (n == null || n === 0) return "0 B";
@@ -144,23 +160,32 @@ function renderEmpty() {
   }
 }
 
-function addRow(id, url) {
+function addRow(id, url, connections = 8) {
   const name = url.split("/").filter(Boolean).pop() || url;
   const div = document.createElement("div");
   div.className = "dl";
   div.innerHTML = `
     <div class="top">
       <div class="name" title="${url}">${name}</div>
-      <div style="display:flex;gap:8px;align-items:center">
+      <div class="actions" style="display:flex;gap:8px;align-items:center">
         <div class="status">starting…</div>
-        <button class="danger cancel">Cancel</button>
+        <button class="ghost act-pause">Pause</button>
+        <button class="danger act-remove">Remove</button>
       </div>
     </div>
     <div class="bar"><div></div></div>
     <div class="meta"><span class="prog">0 B</span><span class="speed"></span></div>`;
-  div.querySelector(".cancel").onclick = () => invoke("cancel_download", { id });
+  div.querySelector(".act-pause").onclick = () => {
+    pausedIds.add(id);
+    invoke("pause_download", { id });
+  };
+  div.querySelector(".act-remove").onclick = async () => {
+    await invoke("cancel_download", { id }).catch(() => {});
+    await invoke("remove_download", { id }).catch(() => {});
+    div.remove(); downloads.delete(id); pausedIds.delete(id); renderEmpty();
+  };
   el("list").prepend(div);
-  downloads.set(id, { el: div, name, url, total: 0, downloaded: 0, lastTs: 0, lastBytes: 0 });
+  downloads.set(id, { el: div, name, url, connections, total: 0, downloaded: 0, lastTs: 0, lastBytes: 0 });
   renderEmpty();
 }
 
@@ -179,21 +204,44 @@ function updateRow(d, downloaded, total) {
     fmtBytes(downloaded) + (d.total ? " / " + fmtBytes(d.total) + ` (${pct.toFixed(0)}%)` : "");
 }
 
+function setActions(d, html) {
+  const box = d.el.querySelector(".actions");
+  const status = box.querySelector(".status");
+  // keep status node, replace buttons
+  box.querySelectorAll("button").forEach(b => b.remove());
+  const frag = document.createElement("span");
+  frag.innerHTML = html;
+  while (frag.firstChild) box.appendChild(frag.firstChild);
+}
+
 function finishRow(id, ok, cancelled, message) {
   const d = downloads.get(id);
   if (!d) return;
+  const wasPaused = pausedIds.has(id);
   const status = d.el.querySelector(".status");
-  status.textContent = cancelled ? "cancelled" : ok ? "done" : "error";
-  status.className = "status " + (ok ? "done" : "error");
+  status.textContent = wasPaused ? "paused" : cancelled ? "cancelled" : ok ? "done" : "error";
+  status.className = "status " + (ok ? "done" : wasPaused ? "" : "error");
   d.el.querySelector(".speed").textContent = message || "";
-  const btn = d.el.querySelector(".cancel");
-  btn.textContent = "Remove";
-  btn.className = "ghost cancel";
-  btn.onclick = async () => {
-    await invoke("remove_download", { id });
-    d.el.remove();
-    downloads.delete(id);
-    renderEmpty();
+
+  if (wasPaused) {
+    setActions(d, `<button class="ghost act-resume">Resume</button><button class="danger act-remove">Remove</button>`);
+    d.el.querySelector(".act-resume").onclick = async () => {
+      pausedIds.delete(id);
+      try {
+        const nid = await invoke("start_download", { url: d.url, output: null, connections: d.connections });
+        addRow(nid, d.url, d.connections);
+      } catch (e) { alert("Resume failed: " + e); }
+      d.el.remove(); downloads.delete(id); renderEmpty();
+    };
+  } else if (ok) {
+    setActions(d, `<button class="ghost act-reveal">Reveal</button><button class="ghost act-remove">Remove</button>`);
+    d.el.querySelector(".act-reveal").onclick = () => invoke("reveal_download", { id });
+  } else {
+    setActions(d, `<button class="danger act-remove">Remove</button>`);
+  }
+  d.el.querySelector(".act-remove").onclick = async () => {
+    await invoke("remove_download", { id }).catch(() => {});
+    d.el.remove(); downloads.delete(id); pausedIds.delete(id); renderEmpty();
   };
 }
 
@@ -214,7 +262,7 @@ el("add").onclick = async () => {
   const connections = parseInt(el("conns").value, 10) || 8;
   try {
     const id = await invoke("start_download", { url, output: null, connections });
-    addRow(id, url);
+    addRow(id, url, connections);
     el("url").value = "";
   } catch (err) { alert("Failed to start: " + err); }
 };
@@ -246,6 +294,26 @@ el("save").onclick = async () => {
     el("save-msg").textContent = "Saved ✓";
     setTimeout(() => el("save-msg").textContent = "", 2000);
   } catch (e) { alert("Save failed: " + e); }
+};
+
+/* ---------- browser integration ---------- */
+let lastInstall = null;
+el("bi-install").onclick = async () => {
+  el("bi-status").textContent = "Installing…";
+  try {
+    lastInstall = await invoke("install_native_host");
+    el("bi-extid").textContent = lastInstall.chrome_extension_id;
+    el("bi-status").innerHTML =
+      `Registered for: ${lastInstall.browsers.join(", ")}<br>` +
+      `<span style="color:var(--muted)">Host: ${lastInstall.host_path}</span>`;
+  } catch (e) {
+    el("bi-status").textContent = "Install failed: " + e;
+  }
+};
+el("bi-open").onclick = async () => {
+  const dir = lastInstall?.extension_dir;
+  if (dir) await invoke("reveal_path", { path: dir });
+  else el("bi-status").textContent = "Run Install first.";
 };
 
 renderEmpty();
