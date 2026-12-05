@@ -1,15 +1,57 @@
+mod settings;
+
+use settings::Settings;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
-struct ActiveDownloads {
+/// Loopback port the native-messaging host uses to reach a running app.
+pub const IPC_ADDR: &str = "127.0.0.1:47831";
+
+struct AppState {
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     counter: AtomicU64,
+    settings: Mutex<Settings>,
+    settings_path: PathBuf,
+}
+
+impl AppState {
+    fn load() -> Self {
+        let dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("turbo-dl");
+        let path = dir.join("settings.json");
+        let settings = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let _ = std::fs::create_dir_all(&dir);
+        Self {
+            cancels: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+            settings: Mutex::new(settings),
+            settings_path: path,
+        }
+    }
+
+    fn get_settings(&self) -> Settings {
+        self.settings.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn save_settings(&self, s: &Settings) -> Result<(), String> {
+        if let Some(parent) = self.settings_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+        std::fs::write(&self.settings_path, json).map_err(|e| e.to_string())?;
+        *self.settings.lock().map_err(|e| e.to_string())? = s.clone();
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -27,7 +69,7 @@ struct DoneEvent {
     message: String,
 }
 
-fn next_id(state: &State<ActiveDownloads>) -> String {
+fn next_id(state: &AppState) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -39,29 +81,40 @@ fn next_id(state: &State<ActiveDownloads>) -> String {
 fn guess_filename(url: &str) -> String {
     url::Url::parse(url)
         .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|s| s.last().map(|x| x.to_string()))
-        })
+        .and_then(|u| u.path_segments().and_then(|s| s.last().map(|x| x.to_string())))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "download.bin".to_string())
 }
 
-fn default_output(url: &str) -> PathBuf {
+fn resolve_output(url: &str, output: Option<String>, settings: &Settings) -> PathBuf {
+    if let Some(o) = output {
+        let p = PathBuf::from(o);
+        if p.is_dir() {
+            return p.join(guess_filename(url));
+        }
+        return p;
+    }
     let name = guess_filename(url);
-    dirs::download_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
+    settings
+        .download_dir
+        .clone()
+        .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")))
         .join(name)
 }
 
-#[tauri::command]
-async fn start_download(
+/// Core: spawn a download task. Returns its id. Shared by the Tauri command
+/// and the loopback IPC server.
+fn spawn_download(
     app: AppHandle,
-    state: State<'_, ActiveDownloads>,
+    state: Arc<AppState>,
     url: String,
     output: Option<String>,
-    connections: usize,
+    connections: Option<usize>,
 ) -> Result<String, String> {
+    let settings = state.get_settings();
+    let conns = connections.unwrap_or(settings.connections).max(1);
+    let out_path = resolve_output(&url, output, &settings);
+
     let id = next_id(&state);
     let cancel = Arc::new(AtomicBool::new(false));
     state
@@ -70,53 +123,52 @@ async fn start_download(
         .map_err(|e| e.to_string())?
         .insert(id.clone(), cancel.clone());
 
-    let out_path = output
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_output(&url));
-
-    // Probe up-front so the UI gets a total size immediately.
-    let client = reqwest::Client::new();
-    let total = match turbo_dl_engine::probe(&client, &url).await {
-        Ok(p) if p.size != u64::MAX => p.size,
-        _ => 0,
-    };
-
-    let app_progress = app.clone();
-    let id_progress = id.clone();
-    let on_progress: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |downloaded| {
-        let _ = app_progress.emit(
-            "dl-progress",
-            ProgressEvent {
-                id: id_progress.clone(),
-                downloaded,
-                total,
-            },
-        );
+    // Probe up-front so progress events carry a total size.
+    let url_probe = url.clone();
+    let probe_total = tauri::async_runtime::spawn(async move {
+        let client = turbo_dl_engine::default_client();
+        turbo_dl_engine::probe(&client, &url_probe)
+            .await
+            .ok()
+            .map(|p| if p.size == u64::MAX { 0 } else { p.size })
+            .unwrap_or(0)
     });
 
-    let app_done = app.clone();
-    let id_done = id.clone();
-    let url_owned = url.clone();
-    let out_owned = out_path.clone();
+    let app2 = app.clone();
+    let id2 = id.clone();
+    let url2 = url.clone();
+    let out2 = out_path.clone();
+    let cancel2 = cancel.clone();
 
     tauri::async_runtime::spawn(async move {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("turbo-dl/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = turbo_dl_engine::default_client();
+        let total = probe_total.await.unwrap_or(0);
+
+        let app_p = app2.clone();
+        let id_p = id2.clone();
+        let cb: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |downloaded| {
+            let _ = app_p.emit(
+                "dl-progress",
+                ProgressEvent {
+                    id: id_p.clone(),
+                    downloaded,
+                    total,
+                },
+            );
+        });
 
         let result = turbo_dl_engine::download(
             &client,
-            &url_owned,
-            &out_owned,
-            connections.max(1),
-            Some(on_progress),
-            Some(cancel.clone()),
+            &url2,
+            &out2,
+            conns,
+            Some(cb),
+            Some(cancel2.clone()),
         )
         .await;
 
         let (ok, cancelled, message) = match &result {
-            Ok(()) => (true, false, format!("saved to {}", out_owned.display())),
+            Ok(()) => (true, false, format!("saved to {}", out2.display())),
             Err(e) => {
                 let msg = e.to_string();
                 let c = msg.contains("cancelled");
@@ -124,10 +176,10 @@ async fn start_download(
             }
         };
 
-        let _ = app_done.emit(
+        let _ = app2.emit(
             "dl-done",
             DoneEvent {
-                id: id_done,
+                id: id2,
                 ok,
                 cancelled,
                 message,
@@ -139,7 +191,28 @@ async fn start_download(
 }
 
 #[tauri::command]
-fn cancel_download(state: State<'_, ActiveDownloads>, id: String) -> Result<(), String> {
+fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
+    state.get_settings()
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, Arc<AppState>>, settings: Settings) -> Result<(), String> {
+    state.save_settings(&settings)
+}
+
+#[tauri::command]
+fn start_download(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    output: Option<String>,
+    connections: Option<usize>,
+) -> Result<String, String> {
+    spawn_download(app, state.inner().clone(), url, output, connections)
+}
+
+#[tauri::command]
+fn cancel_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     let map = state.cancels.lock().map_err(|e| e.to_string())?;
     if let Some(flag) = map.get(&id) {
         flag.store(true, Ordering::Relaxed);
@@ -150,7 +223,7 @@ fn cancel_download(state: State<'_, ActiveDownloads>, id: String) -> Result<(), 
 }
 
 #[tauri::command]
-fn remove_download(state: State<'_, ActiveDownloads>, id: String) -> Result<(), String> {
+fn remove_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     state
         .cancels
         .lock()
@@ -159,14 +232,99 @@ fn remove_download(state: State<'_, ActiveDownloads>, id: String) -> Result<(), 
     Ok(())
 }
 
+// ---------------- loopback IPC (native messaging host -> app) ----------------
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum IpcRequest {
+    /// Enqueue a download. Returns {"id": "..."}.
+    Download {
+        url: String,
+        output: Option<String>,
+        connections: Option<usize>,
+    },
+    /// Fetch current settings (used by extension for file-type checks).
+    GetSettings,
+    /// Check whether a URL passes the file-type filter.
+    Allows { url: String },
+    /// Health check.
+    Ping,
+}
+
+fn settings_json(state: &AppState) -> serde_json::Value {
+    serde_json::to_value(state.get_settings()).unwrap_or(serde_json::json!({}))
+}
+
+async fn handle_ipc(
+    stream: tokio::net::TcpStream,
+    app: AppHandle,
+    state: Arc<AppState>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let resp = match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(IpcRequest::Ping) => serde_json::json!({"ok": true}),
+            Ok(IpcRequest::GetSettings) => serde_json::json!({"ok": true, "settings": settings_json(&state)}),
+            Ok(IpcRequest::Allows { url }) => {
+                let allowed = state.get_settings().allows(&url);
+                serde_json::json!({"ok": true, "allowed": allowed})
+            }
+            Ok(IpcRequest::Download { url, output, connections }) => {
+                match spawn_download(app.clone(), state.clone(), url, output, connections) {
+                    Ok(id) => serde_json::json!({"ok": true, "id": id}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                }
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": format!("bad request: {e}")}),
+        };
+        if writer
+            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap_or_default()).as_bytes())
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn spawn_ipc_server(app: AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(IPC_ADDR).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("turbo-dl IPC: cannot bind {IPC_ADDR}: {e}");
+                return;
+            }
+        };
+        loop {
+            match listener.accept().await {
+                Ok((stream, _addr)) => {
+                    let app = app.clone();
+                    let state = state.clone();
+                    tauri::async_runtime::spawn(handle_ipc(stream, app, state));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let state = Arc::new(AppState::load());
+
     tauri::Builder::default()
-        .manage(ActiveDownloads {
-            cancels: Mutex::new(HashMap::new()),
-            counter: AtomicU64::new(0),
+        .manage(state.clone())
+        .setup(move |app| {
+            spawn_ipc_server(app.handle().clone(), state.clone());
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
             start_download,
             cancel_download,
             remove_download

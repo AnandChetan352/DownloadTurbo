@@ -12,4 +12,4 @@ turbo-dl-engine = { path = "engine" }
 url = "2"
 
 [workspace]
-members = [".", "engine", "app/src-tauri"]
+members = [".", "engine", "host", "app/src-tauri"]

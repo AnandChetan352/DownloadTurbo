@@ -11,9 +11,12 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
-  header { padding: 18px 24px; border-bottom: 1px solid var(--border); display: flex; align-items: baseline; gap: 12px; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--border); display: flex; align-items: baseline; gap: 16px; }
   header h1 { font-size: 20px; margin: 0; }
   header span { color: var(--muted); font-size: 13px; }
+  nav { display: flex; gap: 4px; margin-left: auto; }
+  nav button { background: transparent; color: var(--muted); border: 0; border-radius: 8px; padding: 8px 16px; font-size: 14px; cursor: pointer; }
+  nav button.active { background: var(--panel); color: var(--text); }
   .add-bar { display: flex; gap: 10px; padding: 16px 24px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
   input[type=text], input[type=number] {
     background: var(--panel); border: 1px solid var(--border); color: var(--text);
@@ -39,27 +42,80 @@
   .bar > div { height: 100%; background: var(--accent); width: 0%; transition: width .25s linear; }
   .dl .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
   .empty { color: var(--muted); text-align: center; padding: 60px 0; font-size: 14px; }
+
+  /* settings */
+  .settings { max-width: 640px; }
+  .field { margin-bottom: 22px; }
+  .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .field .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .field input[type=text] { width: 100%; }
+  .radio-row { display: flex; gap: 18px; align-items: center; }
+  .radio-row label { display: flex; gap: 6px; align-items: center; color: var(--text); font-size: 14px; margin: 0; }
+  #ext-list { width: 100%; min-height: 90px; font-family: ui-monospace, monospace; font-size: 13px; }
+  .save-bar { position: sticky; bottom: 0; padding: 14px 0; background: var(--bg); display: flex; gap: 10px; align-items: center; }
+  #save-msg { font-size: 13px; color: var(--green); }
 </style>
 </head>
 <body>
 <header>
   <h1>turbo-dl</h1>
   <span>segmented download accelerator</span>
+  <nav>
+    <button id="tab-dl" class="active">Downloads</button>
+    <button id="tab-settings">Settings</button>
+  </nav>
 </header>
 
-<div class="add-bar">
-  <input id="url" type="text" placeholder="Paste download URL…" />
-  <input id="conns" type="number" value="8" min="1" max="32" title="Parallel connections" />
-  <button id="add">Download</button>
+<div id="page-dl">
+  <div class="add-bar">
+    <input id="url" type="text" placeholder="Paste download URL…" />
+    <input id="conns" type="number" value="8" min="1" max="32" title="Parallel connections" />
+    <button id="add">Download</button>
+  </div>
+  <main id="list"><div class="empty">No downloads yet — paste a URL above.</div></main>
 </div>
 
-<main id="list"><div class="empty">No downloads yet — paste a URL above.</div></main>
+<div id="page-settings" class="settings" style="display:none; padding: 16px 24px;">
+  <div class="field">
+    <label for="s-dir">Download directory</label>
+    <input id="s-dir" type="text" placeholder="(default: system Downloads folder)" />
+    <div class="hint">Absolute path. Leave empty to use the OS default.</div>
+  </div>
+
+  <div class="field">
+    <label for="s-conns">Parallel connections</label>
+    <input id="s-conns" type="number" value="8" min="1" max="32" style="width:90px" />
+    <div class="hint">Segments per download. Higher = faster on range-capable servers, but may get throttled.</div>
+  </div>
+
+  <div class="field">
+    <label>File-type filter (browser auto-capture)</label>
+    <div class="radio-row" style="margin-bottom:10px">
+      <label><input type="radio" name="ft-mode" value="all" checked /> All files</label>
+      <label><input type="radio" name="ft-mode" value="include" /> Only these types</label>
+      <label><input type="radio" name="ft-mode" value="exclude" /> Everything except</label>
+    </div>
+    <textarea id="ext-list" placeholder=".zip&#10;.exe&#10;.iso&#10;.dmg"></textarea>
+    <div class="hint">One extension per line, with the leading dot (e.g. <code>.zip</code>).</div>
+  </div>
+
+  <div class="field">
+    <label for="s-min">Minimum file size for auto-capture (MB)</label>
+    <input id="s-min" type="number" value="0" min="0" style="width:110px" />
+    <div class="hint">0 = capture everything. Filters apply to downloads picked up by the browser extension.</div>
+  </div>
+
+  <div class="save-bar">
+    <button id="save">Save settings</button>
+    <span id="save-msg"></span>
+  </div>
+</div>
 
 <script>
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const downloads = new Map(); // id -> {el, name, total, downloaded, lastTs, lastBytes, speed}
+const downloads = new Map();
 
 function fmtBytes(n) {
   if (n == null || n === 0) return "0 B";
@@ -70,6 +126,17 @@ function fmtBytes(n) {
 
 function el(id) { return document.getElementById(id); }
 
+/* ---------- tabs ---------- */
+el("tab-dl").onclick = () => showTab("dl");
+el("tab-settings").onclick = () => { showTab("settings"); loadSettings(); };
+function showTab(t) {
+  el("page-dl").style.display = t === "dl" ? "" : "none";
+  el("page-settings").style.display = t === "settings" ? "" : "none";
+  el("tab-dl").className = t === "dl" ? "active" : "";
+  el("tab-settings").className = t === "settings" ? "active" : "";
+}
+
+/* ---------- downloads ---------- */
 function renderEmpty() {
   const list = el("list");
   if (downloads.size === 0) {
@@ -95,7 +162,6 @@ function addRow(id, url) {
   el("list").prepend(div);
   downloads.set(id, { el: div, name, url, total: 0, downloaded: 0, lastTs: 0, lastBytes: 0 });
   renderEmpty();
-  return div;
 }
 
 function updateRow(d, downloaded, total) {
@@ -104,13 +170,9 @@ function updateRow(d, downloaded, total) {
   if (d.lastTs) {
     const dt = (now - d.lastTs) / 1000;
     const db = downloaded - d.lastBytes;
-    if (dt > 0.2) {
-      const speedEl = d.el.querySelector(".speed");
-      speedEl.textContent = fmtBytes(db / dt) + "/s";
-    }
+    if (dt > 0.2) d.el.querySelector(".speed").textContent = fmtBytes(db / dt) + "/s";
   }
   d.lastTs = now; d.lastBytes = downloaded; d.downloaded = downloaded;
-
   const pct = d.total ? Math.min(100, (downloaded / d.total) * 100) : 0;
   d.el.querySelector(".bar > div").style.width = pct + "%";
   d.el.querySelector(".prog").textContent =
@@ -139,12 +201,11 @@ listen("dl-progress", (e) => {
   const d = downloads.get(e.payload.id);
   if (d) updateRow(d, e.payload.downloaded, e.payload.total);
 });
-
 listen("dl-done", (e) => {
   const p = e.payload;
   finishRow(p.id, p.ok, p.cancelled, p.ok ? "" : p.message);
   const d = downloads.get(p.id);
-  if (d && p.ok) { d.el.querySelector(".prog").textContent = "complete"; }
+  if (d && p.ok) d.el.querySelector(".prog").textContent = "complete";
 });
 
 el("add").onclick = async () => {
@@ -155,12 +216,38 @@ el("add").onclick = async () => {
     const id = await invoke("start_download", { url, output: null, connections });
     addRow(id, url);
     el("url").value = "";
-  } catch (err) {
-    alert("Failed to start: " + err);
-  }
+  } catch (err) { alert("Failed to start: " + err); }
+};
+el("url").addEventListener("keydown", (e) => { if (e.key === "Enter") el("add").click(); });
+
+/* ---------- settings ---------- */
+async function loadSettings() {
+  const s = await invoke("get_settings");
+  el("s-dir").value = s.download_dir || "";
+  el("s-conns").value = s.connections;
+  const mode = s.file_filter?.mode || "all";
+  document.querySelector(`input[name=ft-mode][value=${mode}]`).checked = true;
+  el("ext-list").value = (s.file_filter?.extensions || []).join("\n");
+  el("s-min").value = Math.round((s.min_size_bytes || 0) / 1048576);
+}
+
+el("save").onclick = async () => {
+  const exts = el("ext-list").value.split("\n").map(x => x.trim().toLowerCase())
+    .filter(x => x.length > 1 && x.startsWith("."));
+  const mode = document.querySelector("input[name=ft-mode]:checked").value;
+  const settings = {
+    download_dir: el("s-dir").value.trim() || null,
+    connections: parseInt(el("s-conns").value, 10) || 8,
+    file_filter: { mode, extensions: exts },
+    min_size_bytes: (parseInt(el("s-min").value, 10) || 0) * 1048576,
+  };
+  try {
+    await invoke("save_settings", { settings });
+    el("save-msg").textContent = "Saved ✓";
+    setTimeout(() => el("save-msg").textContent = "", 2000);
+  } catch (e) { alert("Save failed: " + e); }
 };
 
-el("url").addEventListener("keydown", (e) => { if (e.key === "Enter") el("add").click(); });
 renderEmpty();
 </script>
 </body>
