@@ -4,7 +4,7 @@ use reqwest::header::{HeaderValue, RANGE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -15,6 +15,15 @@ pub struct DownloadMeta {
     pub output: String,
     pub total_size: u64,
     pub connections: usize,
+}
+
+/// Shared HTTP client with sensible defaults for downloads.
+pub fn default_client() -> Client {
+    Client::builder()
+        .user_agent(concat!("turbo-dl/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| Client::new())
 }
 
 pub struct Probe {
@@ -94,6 +103,7 @@ async fn download_part(
     start: u64,
     end: u64,
     downloaded: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let expected = end - start + 1;
 
@@ -119,6 +129,9 @@ async fn download_part(
     const MAX_ATTEMPTS: usize = 4;
     let mut attempt = 0;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("download cancelled");
+        }
         attempt += 1;
         let resp = req
             .try_clone()
@@ -147,6 +160,9 @@ async fn download_part(
         let mut stream = resp.bytes_stream();
         let mut got_this_round: u64 = 0;
         while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("download cancelled");
+            }
             let chunk = chunk.context("stream error mid-download")?;
             file.write_all(&chunk).await.context("write error")?;
             got_this_round += chunk.len() as u64;
@@ -173,7 +189,9 @@ pub async fn download(
     output: &Path,
     connections: usize,
     on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
+    let cancel = cancel.unwrap_or_default();
     let probe = probe(client, url).await?;
 
     if let Some(parent) = output.parent() {
@@ -181,7 +199,7 @@ pub async fn download(
     }
 
     if !probe.supports_ranges || probe.size == u64::MAX || connections <= 1 {
-        return download_single(client, &probe.final_url, output, probe.size, on_progress).await;
+        return download_single(client, &probe.final_url, output, probe.size, on_progress, cancel).await;
     }
 
     // Persist metadata so a later run can validate resume.
@@ -213,7 +231,14 @@ pub async fn download(
         cursor += len;
     }
 
-    let downloaded = Arc::new(AtomicU64::new(0));
+    // Pre-seed the progress counter with bytes already on disk (resume case).
+    let mut already: u64 = 0;
+    for i in 0..connections {
+        if let Ok(m) = fs::metadata(part_path(output, i)).await {
+            already += m.len();
+        }
+    }
+    let downloaded = Arc::new(AtomicU64::new(already.min(probe.size)));
     let progress_dl = downloaded.clone();
     let progress_cb = on_progress.clone();
 
@@ -245,8 +270,9 @@ pub async fn download(
         let path = part_path(output, i);
         let (start, end) = (*start, *end);
         let dl = progress_dl.clone();
+        let cancel = cancel.clone();
         handles.push(tokio::spawn(async move {
-            download_part(&client, &url, &path, start, end, dl).await
+            download_part(&client, &url, &path, start, end, dl, cancel).await
         }));
     }
 
@@ -310,6 +336,7 @@ async fn download_single(
     output: &Path,
     size_hint: u64,
     on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let resp = client.get(url).send().await.context("download request failed")?;
     if !resp.status().is_success() {
@@ -323,6 +350,9 @@ async fn download_single(
     let bar_total = if size_hint == u64::MAX { None } else { Some(size_hint) };
     let _ = bar_total;
     while let Some(chunk) = stream.next().await {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("download cancelled");
+        }
         let chunk = chunk.context("stream error")?;
         total += chunk.len() as u64;
         file.write_all(&chunk).await?;

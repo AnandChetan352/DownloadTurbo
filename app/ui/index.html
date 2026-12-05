@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>turbo-dl</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --border: #262b36;
+    --text: #e6e9ef; --muted: #8b93a3; --accent: #4f8cff; --green: #3fb96b; --red: #e05d5d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--border); display: flex; align-items: baseline; gap: 12px; }
+  header h1 { font-size: 20px; margin: 0; }
+  header span { color: var(--muted); font-size: 13px; }
+  .add-bar { display: flex; gap: 10px; padding: 16px 24px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  input[type=text], input[type=number] {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 10px 12px; font-size: 14px;
+  }
+  #url { flex: 1; min-width: 260px; }
+  #conns { width: 76px; }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+    padding: 10px 18px; font-size: 14px; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.1); }
+  button.ghost { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; font-size: 12px; }
+  button.danger { background: transparent; border: 1px solid var(--red); color: var(--red); padding: 6px 12px; font-size: 12px; }
+  main { padding: 16px 24px; }
+  .dl { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  .dl .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .dl .name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dl .status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .dl .status.done { color: var(--green); }
+  .dl .status.error { color: var(--red); }
+  .bar { height: 8px; background: var(--border); border-radius: 4px; margin: 10px 0 6px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); width: 0%; transition: width .25s linear; }
+  .dl .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .empty { color: var(--muted); text-align: center; padding: 60px 0; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>turbo-dl</h1>
+  <span>segmented download accelerator</span>
+</header>
+
+<div class="add-bar">
+  <input id="url" type="text" placeholder="Paste download URL…" />
+  <input id="conns" type="number" value="8" min="1" max="32" title="Parallel connections" />
+  <button id="add">Download</button>
+</div>
+
+<main id="list"><div class="empty">No downloads yet — paste a URL above.</div></main>
+
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const downloads = new Map(); // id -> {el, name, total, downloaded, lastTs, lastBytes, speed}
+
+function fmtBytes(n) {
+  if (n == null || n === 0) return "0 B";
+  const u = ["B","KB","MB","GB","TB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + " " + u[i];
+}
+
+function el(id) { return document.getElementById(id); }
+
+function renderEmpty() {
+  const list = el("list");
+  if (downloads.size === 0) {
+    list.innerHTML = '<div class="empty">No downloads yet — paste a URL above.</div>';
+  }
+}
+
+function addRow(id, url) {
+  const name = url.split("/").filter(Boolean).pop() || url;
+  const div = document.createElement("div");
+  div.className = "dl";
+  div.innerHTML = `
+    <div class="top">
+      <div class="name" title="${url}">${name}</div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <div class="status">starting…</div>
+        <button class="danger cancel">Cancel</button>
+      </div>
+    </div>
+    <div class="bar"><div></div></div>
+    <div class="meta"><span class="prog">0 B</span><span class="speed"></span></div>`;
+  div.querySelector(".cancel").onclick = () => invoke("cancel_download", { id });
+  el("list").prepend(div);
+  downloads.set(id, { el: div, name, url, total: 0, downloaded: 0, lastTs: 0, lastBytes: 0 });
+  renderEmpty();
+  return div;
+}
+
+function updateRow(d, downloaded, total) {
+  if (total > 0) d.total = total;
+  const now = performance.now();
+  if (d.lastTs) {
+    const dt = (now - d.lastTs) / 1000;
+    const db = downloaded - d.lastBytes;
+    if (dt > 0.2) {
+      const speedEl = d.el.querySelector(".speed");
+      speedEl.textContent = fmtBytes(db / dt) + "/s";
+    }
+  }
+  d.lastTs = now; d.lastBytes = downloaded; d.downloaded = downloaded;
+
+  const pct = d.total ? Math.min(100, (downloaded / d.total) * 100) : 0;
+  d.el.querySelector(".bar > div").style.width = pct + "%";
+  d.el.querySelector(".prog").textContent =
+    fmtBytes(downloaded) + (d.total ? " / " + fmtBytes(d.total) + ` (${pct.toFixed(0)}%)` : "");
+}
+
+function finishRow(id, ok, cancelled, message) {
+  const d = downloads.get(id);
+  if (!d) return;
+  const status = d.el.querySelector(".status");
+  status.textContent = cancelled ? "cancelled" : ok ? "done" : "error";
+  status.className = "status " + (ok ? "done" : "error");
+  d.el.querySelector(".speed").textContent = message || "";
+  const btn = d.el.querySelector(".cancel");
+  btn.textContent = "Remove";
+  btn.className = "ghost cancel";
+  btn.onclick = async () => {
+    await invoke("remove_download", { id });
+    d.el.remove();
+    downloads.delete(id);
+    renderEmpty();
+  };
+}
+
+listen("dl-progress", (e) => {
+  const d = downloads.get(e.payload.id);
+  if (d) updateRow(d, e.payload.downloaded, e.payload.total);
+});
+
+listen("dl-done", (e) => {
+  const p = e.payload;
+  finishRow(p.id, p.ok, p.cancelled, p.ok ? "" : p.message);
+  const d = downloads.get(p.id);
+  if (d && p.ok) { d.el.querySelector(".prog").textContent = "complete"; }
+});
+
+el("add").onclick = async () => {
+  const url = el("url").value.trim();
+  if (!url) return;
+  const connections = parseInt(el("conns").value, 10) || 8;
+  try {
+    const id = await invoke("start_download", { url, output: null, connections });
+    addRow(id, url);
+    el("url").value = "";
+  } catch (err) {
+    alert("Failed to start: " + err);
+  }
+};
+
+el("url").addEventListener("keydown", (e) => { if (e.key === "Enter") el("add").click(); });
+renderEmpty();
+</script>
+</body>
+</html>

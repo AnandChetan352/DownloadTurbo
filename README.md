@@ -22,8 +22,8 @@ it multiplies it:
 
 | Level | Scope | Status |
 |-------|-------|--------|
-| 1 | Core segmented engine + CLI | ✅ done |
-| 2 | Cross-platform GUI (Tauri: Win/macOS/Linux) | planned |
+| 1 | Core segmented engine (`engine/` crate) + CLI | ✅ done |
+| 2 | Tauri desktop app (`app/`) — queue UI, progress, speed, cancel | ✅ done (dev build verified) |
 | 3 | Browser extension + native messaging host | planned |
 | 4 | System integration (WFP/network interception, autostart, browser detection) | planned |
 
@@ -48,6 +48,36 @@ the GNU toolchain + MinGW-w64 works:
 ```sh
 cargo build --release
 ```
+
+## Repository layout
+
+```
+engine/          turbo-dl-engine crate — probe, segmented download, resume, cancel
+src/             turbo-dl CLI (thin wrapper over the engine)
+app/src-tauri/   Tauri v2 backend (commands, events, download manager state)
+app/ui/          frontend (vanilla HTML/JS, no bundler — withGlobalTauri)
+scripts/         icon generator (node)
+build-msvc.bat   Windows helper: vcvars64 + cargo for the MSVC toolchain
+```
+
+## Desktop app
+
+The GUI is a Tauri v2 app (`app/`). On Windows it must be built with the
+**MSVC** toolchain (WebView2 loader is MSVC-only):
+
+```bat
+build-msvc.bat build -p turbo-dl-app
+build-msvc.bat run -p turbo-dl-app
+```
+
+On macOS/Linux the default toolchain works:
+
+```sh
+cargo tauri dev -- --release   # or: cd app/src-tauri && cargo run
+```
+
+The UI supports multiple concurrent downloads, live progress/speed, and
+cancellation. Downloads default to `~/Downloads` (OS download dir).
 
 ## Roadmap
 

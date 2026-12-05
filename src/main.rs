@@ -1,11 +1,10 @@
-mod engine;
+use turbo_dl_engine as engine;
 
 use anyhow::Result;
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(name = "turbo-dl", version, about = "High-speed segmented download accelerator")]
@@ -42,10 +41,7 @@ fn guess_filename(url: &str) -> String {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("turbo-dl/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
+    let client = engine::default_client();
 
     let output = match &args.output {
         Some(p) => {
@@ -94,6 +90,7 @@ async fn main() -> Result<()> {
         &output,
         args.connections,
         Some(cb),
+        None,
     )
     .await;
 
