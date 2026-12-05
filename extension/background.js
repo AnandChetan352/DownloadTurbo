@@ -15,14 +15,29 @@ function connect() {
     port = chrome.runtime.connectNative(HOST);
     wirePort(port);
     port.onDisconnect.addListener(() => {
+      const err = chrome.runtime.lastError;
+      console.warn("turbo-dl native port disconnected:", err && err.message);
       port = null;
       // Retry a few times; the app may simply not be running yet.
       setTimeout(connect, 5000);
     });
     refreshSettings();
+    console.log("turbo-dl native port connected");
   } catch (e) {
+    console.warn("turbo-dl connectNative failed:", e);
     setTimeout(connect, 5000);
   }
+}
+
+// Last-resort connect attempt right before handing off a download — the
+// service worker may have just woken up and not finished connecting yet.
+async function ensurePort() {
+  if (port) return true;
+  connect();
+  for (let i = 0; i < 20 && !port; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return !!port;
 }
 
 // Serialize requests: native messaging responses aren't correlated to
@@ -109,6 +124,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (!url || !/^https?:/i.test(url)) return;
   if (!passesFilter(url)) return;
 
+  if (!(await ensurePort())) {
+    console.warn("turbo-dl: native host unavailable, leaving download to browser");
+    return;
+  }
   const ok = await handToTurboDl(url);
   if (ok) {
     // Stop the browser's own download; turbo-dl takes over.

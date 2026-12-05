@@ -3,7 +3,7 @@
   "name": "turbo-dl Integration",
   "version": "0.1.0",
   "description": "Hands browser downloads to the turbo-dl accelerator.",
-  "permissions": ["downloads", "contextMenus", "storage"],
+  "permissions": ["downloads", "contextMenus", "storage", "nativeMessaging"],
   "background": {
     "service_worker": "background.js"
   },
