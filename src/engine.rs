@@ -1,0 +1,337 @@
+use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
+use reqwest::header::{HeaderValue, RANGE};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::fs;
+use tokio::io::AsyncWriteExt;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadMeta {
+    pub url: String,
+    pub output: String,
+    pub total_size: u64,
+    pub connections: usize,
+}
+
+pub struct Probe {
+    pub size: u64,
+    pub supports_ranges: bool,
+    pub final_url: String,
+}
+
+/// Probe the server: try a 1-byte range request first, fall back to GET headers.
+pub async fn probe(client: &Client, url: &str) -> Result<Probe> {
+    let resp = client
+        .get(url)
+        .header(RANGE, HeaderValue::from_static("bytes=0-0"))
+        .send()
+        .await
+        .context("probe request failed")?;
+
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let final_url = resp.url().to_string();
+
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        // Content-Range: bytes 0-0/12345  (or */12345)
+        if let Some(cr) = headers.get("content-range").and_then(|v| v.to_str().ok()) {
+            if let Some(total) = cr.rsplit('/').next().and_then(|t| t.trim().parse::<u64>().ok()) {
+                return Ok(Probe {
+                    size: total,
+                    supports_ranges: total > 0,
+                    final_url,
+                });
+            }
+        }
+    }
+
+    if status == reqwest::StatusCode::OK {
+        // No range support (server ignored Range). Drain body and report size.
+        if let Some(cl) = headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return Ok(Probe {
+                size: cl,
+                supports_ranges: false,
+                final_url,
+            });
+        }
+        // Unknown length: still downloadable as a single stream.
+        return Ok(Probe {
+            size: u64::MAX,
+            supports_ranges: false,
+            final_url,
+        });
+    }
+
+    bail!("server returned unexpected status {status} for {url}");
+}
+
+fn part_path(output: &Path, index: usize) -> PathBuf {
+    let mut name = output.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tdl-part-{index}"));
+    output.with_file_name(name)
+}
+
+fn meta_path(output: &Path) -> PathBuf {
+    let mut name = output.file_name().unwrap_or_default().to_os_string();
+    name.push(".tdl-meta.json");
+    output.with_file_name(name)
+}
+
+/// Download one byte range [start, end] inclusive into `path`, resuming if the
+/// file already holds a prefix of the expected range.
+async fn download_part(
+    client: &Client,
+    url: &str,
+    path: &Path,
+    start: u64,
+    end: u64,
+    downloaded: Arc<AtomicU64>,
+) -> Result<()> {
+    let expected = end - start + 1;
+
+    // Resume: if part file exists, figure out how many bytes are already there.
+    let mut have: u64 = match fs::metadata(path).await {
+        Ok(m) => m.len().min(expected),
+        Err(_) => 0,
+    };
+
+    if have == expected {
+        downloaded.fetch_add(expected, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let range_start = start + have;
+    let mut req = client.get(url);
+    req = req.header(
+        RANGE,
+        HeaderValue::from_str(&format!("bytes={range_start}-{end}"))
+            .context("invalid range header")?,
+    );
+
+    const MAX_ATTEMPTS: usize = 4;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let resp = req
+            .try_clone()
+            .context("request not cloneable")?
+            .send()
+            .await
+            .context("part request failed")?;
+
+        let status = resp.status();
+        if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+            if attempt >= MAX_ATTEMPTS {
+                bail!("part {start}-{end}: server returned {status} after {attempt} attempts");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+            continue;
+        }
+
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(true)
+            .open(path)
+            .await
+            .with_context(|| format!("cannot open part file {}", path.display()))?;
+
+        let mut stream = resp.bytes_stream();
+        let mut got_this_round: u64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("stream error mid-download")?;
+            file.write_all(&chunk).await.context("write error")?;
+            got_this_round += chunk.len() as u64;
+            downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+        file.flush().await.ok();
+
+        have += got_this_round;
+        if have >= expected {
+            return Ok(());
+        }
+        // Short read: loop again to resume from where we stopped.
+        if attempt >= MAX_ATTEMPTS {
+            bail!("part {start}-{end}: incomplete after {attempt} attempts ({have}/{expected} bytes)");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+    }
+}
+
+/// Download `url` to `output` using `connections` parallel range streams.
+pub async fn download(
+    client: &Client,
+    url: &str,
+    output: &Path,
+    connections: usize,
+    on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+) -> Result<()> {
+    let probe = probe(client, url).await?;
+
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).await.ok();
+    }
+
+    if !probe.supports_ranges || probe.size == u64::MAX || connections <= 1 {
+        return download_single(client, &probe.final_url, output, probe.size, on_progress).await;
+    }
+
+    // Persist metadata so a later run can validate resume.
+    let meta = DownloadMeta {
+        url: url.to_string(),
+        output: output.display().to_string(),
+        total_size: probe.size,
+        connections,
+    };
+    fs::write(
+        meta_path(output),
+        serde_json::to_string_pretty(&meta)?,
+    )
+    .await
+    .ok();
+
+    // Split into `connections` contiguous ranges.
+    let n = connections.max(1) as u64;
+    let base = probe.size / n;
+    let rem = probe.size % n;
+    let mut ranges = Vec::with_capacity(connections);
+    let mut cursor = 0u64;
+    for i in 0..connections {
+        let len = base + if (i as u64) < rem { 1 } else { 0 };
+        if len == 0 {
+            break;
+        }
+        ranges.push((cursor, cursor + len - 1));
+        cursor += len;
+    }
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let progress_dl = downloaded.clone();
+    let progress_cb = on_progress.clone();
+
+    // Progress reporter task.
+    let reporter = {
+        let dl = progress_dl.clone();
+        tokio::spawn(async move {
+            let mut last = 0u64;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let cur = dl.load(Ordering::Relaxed);
+                if cur != last {
+                    last = cur;
+                    if let Some(cb) = &progress_cb {
+                        cb(cur);
+                    }
+                }
+                if cur >= probe.size {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut handles = Vec::new();
+    for (i, (start, end)) in ranges.iter().enumerate() {
+        let client = client.clone();
+        let url = probe.final_url.clone();
+        let path = part_path(output, i);
+        let (start, end) = (*start, *end);
+        let dl = progress_dl.clone();
+        handles.push(tokio::spawn(async move {
+            download_part(&client, &url, &path, start, end, dl).await
+        }));
+    }
+
+    let mut first_err = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(anyhow::anyhow!("download task panicked: {e}"));
+                }
+            }
+        }
+    }
+    reporter.abort();
+
+    if let Some(e) = first_err {
+        return Err(e.context("segmented download failed; part files kept for resume"));
+    }
+
+    assemble(output, connections).await?;
+
+    // Clean up part files and meta on success.
+    for i in 0..connections {
+        let _ = fs::remove_file(part_path(output, i)).await;
+    }
+    let _ = fs::remove_file(meta_path(output)).await;
+
+    Ok(())
+}
+
+/// Concatenate `.tdl-part-*` files into the final output.
+async fn assemble(output: &Path, connections: usize) -> Result<()> {
+    let tmp = output.with_extension("tdl-tmp");
+    let mut out = fs::File::create(&tmp).await?;
+    for i in 0..connections {
+        let part = part_path(output, i);
+        match fs::File::open(&part).await {
+            Ok(mut f) => {
+                tokio::io::copy(&mut f, &mut out).await?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    out.flush().await?;
+    drop(out);
+    fs::rename(&tmp, output).await?;
+    Ok(())
+}
+
+/// Single-stream fallback for servers without Range support.
+async fn download_single(
+    client: &Client,
+    url: &str,
+    output: &Path,
+    size_hint: u64,
+    on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+) -> Result<()> {
+    let resp = client.get(url).send().await.context("download request failed")?;
+    if !resp.status().is_success() {
+        bail!("server returned {}", resp.status());
+    }
+
+    let tmp = output.with_extension("tdl-tmp");
+    let mut file = fs::File::create(&tmp).await?;
+    let mut stream = resp.bytes_stream();
+    let mut total = 0u64;
+    let bar_total = if size_hint == u64::MAX { None } else { Some(size_hint) };
+    let _ = bar_total;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("stream error")?;
+        total += chunk.len() as u64;
+        file.write_all(&chunk).await?;
+        if let Some(cb) = &on_progress {
+            cb(total);
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    fs::rename(&tmp, output).await?;
+    Ok(())
+}
