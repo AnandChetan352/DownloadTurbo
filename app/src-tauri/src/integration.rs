@@ -25,6 +25,11 @@ pub struct BrowserIds {
     /// AMO signed XPI URL for Firefox auto-install (set after AMO listing).
     #[serde(default)]
     pub firefox_xpi_url: Option<String>,
+    /// HTTPS update-manifest URL for force-install policies. Chrome rejects
+    /// file:// and http:// update URLs outright, so this must be a stable
+    /// HTTPS endpoint — we use GitHub Releases' /latest/download/ alias.
+    #[serde(default)]
+    pub update_url: Option<String>,
 }
 
 /// All directories that could hold `browser-ids.json` / the CRX: next to
@@ -176,13 +181,18 @@ pub fn install_browser_policies(
     ids: &BrowserIds,
     prefer_hklm: bool,
 ) -> Vec<String> {
-    // Pick the distribution channel: Chrome Web Store once published,
-    // self-hosted CRX until then.
+    // Pick the distribution channel. Chrome only accepts HTTPS update URLs
+    // for force-install (file:// and http:// are rejected as invalid), so:
+    //   1. Chrome Web Store once the listing is published
+    //   2. self-hosted HTTPS manifest (GitHub Releases /latest/download/)
+    //   3. file:// local manifest — last resort, mostly for local testing
     let (ext_id, update_url) = if let Some(store) = &ids.store_id {
         (
             store.clone(),
             "https://clients2.google.com/service/update2/crx".to_string(),
         )
+    } else if let (Some(crx), Some(url)) = (&ids.crx_id, &ids.update_url) {
+        (crx.clone(), url.clone())
     } else if let Some(crx) = &ids.crx_id {
         (crx.clone(), file_url(update_xml_path))
     } else {

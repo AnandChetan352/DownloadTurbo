@@ -1,5 +1,6 @@
 {
   "crx_id": "mdlgjcjfjlbfkkhimfohgonmlklmdplj",
   "store_id": null,
-  "firefox_xpi_url": null
+  "firefox_xpi_url": null,
+  "update_url": "https://github.com/AnandChetan352/DownloadTurbo/releases/latest/download/update.xml"
 }
