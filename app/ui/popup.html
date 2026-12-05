@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>DownloadTurbo</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --border: #262b36;
+    --text: #e6e9ef; --muted: #8b93a3; --accent: #4f8cff; --green: #3fb96b; --red: #e05d5d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 15px; margin: 0 0 2px; }
+  header p { margin: 0; font-size: 12px; color: var(--muted); }
+  #list { padding: 10px 14px; max-height: 300px; overflow-y: auto; }
+  .item { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+  .item .name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .url { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 3px 0 8px; }
+  .item .dir { font-size: 11px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 8px; }
+  .item .row { display: flex; gap: 8px; }
+  button { border: 0; border-radius: 7px; padding: 7px 12px; font-size: 12px; cursor: pointer; }
+  .start { background: var(--accent); color: #fff; flex: 1; }
+  .dir-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); }
+  .cancel { background: transparent; border: 1px solid var(--red); color: var(--red); }
+  .empty { color: var(--muted); text-align: center; padding: 30px 0; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Download detected</h1>
+  <p>DownloadTurbo can accelerate this download</p>
+</header>
+<div id="list"><div class="empty">No pending downloads.</div></div>
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const pending = new Map();
+const el = id => document.getElementById(id);
+
+function render() {
+  const list = el("list");
+  if (pending.size === 0) {
+    list.innerHTML = '<div class="empty">No pending downloads.</div>';
+    return;
+  }
+  list.innerHTML = "";
+  for (const [id, p] of pending) {
+    const div = document.createElement("div");
+    div.className = "item";
+    div.innerHTML = `
+      <div class="name" title="${p.url}">${p.name}</div>
+      <div class="url" title="${p.url}">${p.url}</div>
+      <div class="dir">${p.dir ? "→ " + p.dir : "→ default folder"}</div>
+      <div class="row">
+        <button class="start">Start download</button>
+        <button class="dir-btn">Change dir</button>
+        <button class="cancel">Cancel</button>
+      </div>`;
+    div.querySelector(".start").onclick = async () => {
+      pending.delete(id); render();
+      await invoke("approve_download", { id }).catch(e => console.warn(e));
+    };
+    div.querySelector(".dir-btn").onclick = async () => {
+      const dir = await invoke("pick_directory").catch(() => null);
+      if (dir) { p.dir = dir; await invoke("set_pending_dir", { id, dir }).catch(()=>{}); render(); }
+    };
+    div.querySelector(".cancel").onclick = async () => {
+      pending.delete(id); render();
+      await invoke("reject_download", { id }).catch(e => console.warn(e));
+    };
+    list.appendChild(div);
+  }
+}
+
+async function refresh() {
+  try {
+    const items = await invoke("list_pending");
+    pending.clear();
+    for (const p of items) pending.set(p.id, p);
+    render();
+  } catch (e) { console.warn(e); }
+}
+
+listen("dl-pending", () => refresh());
+listen("dl-pending-removed", (e) => { pending.delete(e.payload.id); render(); });
+refresh();
+</script>
+</body>
+</html>

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "turbo-dl",
+  "productName": "DownloadTurbo",
   "version": "0.1.0",
-  "identifier": "com.turbodl.desktop",
+  "identifier": "com.downloadturbo.desktop",
   "build": {
     "frontendDist": "../ui"
   },
@@ -11,12 +11,24 @@
     "windows": [
       {
         "label": "main",
-        "title": "turbo-dl",
+        "title": "DownloadTurbo",
         "width": 920,
         "height": 680,
         "minWidth": 640,
         "minHeight": 480,
         "resizable": true
+      },
+      {
+        "label": "capture",
+        "title": "DownloadTurbo — download detected",
+        "url": "popup.html",
+        "width": 480,
+        "height": 320,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": true
       }
     ],
     "security": {
@@ -29,7 +41,7 @@
     "icon": ["icons/icon.ico"],
     "resources": {
       "../../extension": "extension/",
-      "../../target/release/turbo-dl-host.exe": "turbo-dl-host.exe"
+      "../../target/release/downloadturbo-host.exe": "downloadturbo-host.exe"
     }
   }
 }

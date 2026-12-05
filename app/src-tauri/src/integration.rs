@@ -2,7 +2,7 @@
 //!
 //! Copies the bundled `extension/` into a fixed per-user directory,
 //! computes the deterministic Chromium extension ID for that path,
-//! writes `com.turbodl.host` manifests for every supported browser, and
+//! writes `com.downloadturbo.host` manifests for every supported browser, and
 //! registers them (HKCU registry on Windows — no admin required).
 
 use serde::Serialize;
@@ -70,9 +70,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 fn find_host_exe(app: &tauri::AppHandle) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
-        "turbo-dl-host.exe"
+        "downloadturbo-host.exe"
     } else {
-        "turbo-dl-host"
+        "downloadturbo-host"
     };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -109,7 +109,7 @@ fn register_chromium_registry(manifest_path: &Path, browsers: &[&str]) -> Vec<St
     let mut done = Vec::new();
     for browser in browsers {
         let key = format!(
-            r"HKCU\Software\{}\NativeMessagingHosts\com.turbodl.host",
+            r"HKCU\Software\{}\NativeMessagingHosts\com.downloadturbo.host",
             browser
         );
         let status = std::process::Command::new("reg")
@@ -119,7 +119,7 @@ fn register_chromium_registry(manifest_path: &Path, browsers: &[&str]) -> Vec<St
             .output();
         match status {
             Ok(o) if o.status.success() => done.push(browser.to_string()),
-            _ => eprintln!("turbo-dl: registry add failed for {browser}"),
+            _ => eprintln!("downloadturbo: registry add failed for {browser}"),
         }
     }
     done
@@ -132,9 +132,26 @@ fn register_chromium_registry(_manifest_path: &Path, _browsers: &[&str]) -> Vec<
     Vec::new()
 }
 
+#[cfg(windows)]
+fn unregister_legacy_registry(browsers: &[&str]) {
+    // Remove com.turbodl.host keys left behind by the pre-rename installs.
+    for browser in browsers {
+        let key = format!(
+            r"HKCU\Software\{}\NativeMessagingHosts\com.turbodl.host",
+            browser
+        );
+        let _ = std::process::Command::new("reg")
+            .args(["delete", &key, "/f"])
+            .output();
+    }
+}
+
+#[cfg(not(windows))]
+fn unregister_legacy_registry(_browsers: &[&str]) {}
+
 pub fn install_native_host(app: &tauri::AppHandle) -> Result<InstallReport, String> {
     let host = find_host_exe(app).ok_or_else(|| {
-        "turbo-dl-host executable not found next to the app or in resources"
+        "downloadturbo-host executable not found next to the app or in resources"
             .to_string()
     })?;
     let host = normalize_path(&fs::canonicalize(&host).map_err(|e| e.to_string())?);
@@ -145,7 +162,7 @@ pub fn install_native_host(app: &tauri::AppHandle) -> Result<InstallReport, Stri
     // Fixed install location => deterministic extension ID.
     let base = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("turbo-dl");
+        .join("downloadturbo");
     let ext_dst = base.join("extension");
     copy_dir_recursive(&ext_src, &ext_dst).map_err(|e| format!("copy extension: {e}"))?;
 
@@ -155,10 +172,10 @@ pub fn install_native_host(app: &tauri::AppHandle) -> Result<InstallReport, Stri
     // --- Chromium manifest (Chrome/Edge/Brave/Opera/Vivaldi/CocCoc) ---
     let nm_dir = base.join("NativeMessagingHosts");
     fs::create_dir_all(&nm_dir).map_err(|e| e.to_string())?;
-    let manifest_path = nm_dir.join("com.turbodl.host.json");
+    let manifest_path = nm_dir.join("com.downloadturbo.host.json");
     let manifest = serde_json::json!({
-        "name": "com.turbodl.host",
-        "description": "turbo-dl download accelerator helper",
+        "name": "com.downloadturbo.host",
+        "description": "DownloadTurbo download accelerator helper",
         "path": host.to_string_lossy(),
         "type": "stdio",
         "allowed_origins": [format!("chrome-extension://{ext_id}/")]
@@ -177,20 +194,28 @@ pub fn install_native_host(app: &tauri::AppHandle) -> Result<InstallReport, Stri
             r"CocCoc\Browser",
         ],
     );
+    unregister_legacy_registry(&[
+        r"Google\Chrome",
+        r"Microsoft\Edge",
+        r"BraveSoftware\Brave-Browser",
+        r"Opera Software\Opera Stable",
+        r"Vivaldi",
+        r"CocCoc\Browser",
+    ]);
 
     // Non-Windows Chromium browsers read this fixed location directly.
     #[cfg(target_os = "macos")]
     {
         let dir = PathBuf::from("/Library/Google/Chrome/NativeMessagingHosts");
         let _ = fs::create_dir_all(&dir);
-        let _ = fs::copy(&manifest_path, dir.join("com.turbodl.host.json"));
+        let _ = fs::copy(&manifest_path, dir.join("com.downloadturbo.host.json"));
         browsers.push("Google Chrome (macOS manifest)".into());
     }
     #[cfg(target_os = "linux")]
     {
         let dir = PathBuf::from("/etc/opt/chrome/native-messaging-hosts");
         let _ = fs::create_dir_all(&dir);
-        let _ = fs::copy(&manifest_path, dir.join("com.turbodl.host.json"));
+        let _ = fs::copy(&manifest_path, dir.join("com.downloadturbo.host.json"));
         browsers.push("Google Chrome (linux manifest)".into());
     }
 
@@ -200,14 +225,14 @@ pub fn install_native_host(app: &tauri::AppHandle) -> Result<InstallReport, Stri
         .unwrap_or_else(|| base.join("firefox-native"));
     let _ = fs::create_dir_all(&ff_dir);
     let ff_manifest = serde_json::json!({
-        "name": "com.turbodl.host",
-        "description": "turbo-dl download accelerator helper",
+        "name": "com.downloadturbo.host",
+        "description": "DownloadTurbo download accelerator helper",
         "path": host.to_string_lossy(),
         "type": "stdio",
-        "allowed_extensions": ["turbo-dl@turbo-dl.local"]
+        "allowed_extensions": ["downloadturbo@downloadturbo.local"]
     });
     let _ = fs::write(
-        ff_dir.join("com.turbodl.host.json"),
+        ff_dir.join("com.downloadturbo.host.json"),
         serde_json::to_string_pretty(&ff_manifest).unwrap(),
     );
     browsers.push("Firefox (manifest written)".into());

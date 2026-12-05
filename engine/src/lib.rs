@@ -20,7 +20,7 @@ pub struct DownloadMeta {
 /// Shared HTTP client with sensible defaults for downloads.
 pub fn default_client() -> Client {
     Client::builder()
-        .user_agent(concat!("turbo-dl/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("DownloadTurbo/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| Client::new())

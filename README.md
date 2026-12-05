@@ -1,11 +1,11 @@
-# turbo-dl
+# DownloadTurbo
 
 A high-speed download accelerator — IDM-class segmented downloading with a
 cross-platform UI and seamless browser integration.
 
 ## How it works
 
-Like Internet Download Manager, turbo-dl does not make your bandwidth faster —
+Like Internet Download Manager, DownloadTurbo does not make your bandwidth faster —
 it multiplies it:
 
 1. **Probe** the server with a `Range: bytes=0-0` request to learn the file
@@ -84,7 +84,7 @@ cancellation. Downloads default to `~/Downloads` (OS download dir).
 - **Level 2** — Tauri desktop app: download queue, per-file speed graphs,
   pause/resume, category rules. Ships as `.msi` / `.dmg` / `.deb`+`.rpm`+AppImage.
 - **Level 3** — WebExtension (Chromium + Firefox) speaking to a native
-  messaging host (`com.turbodl.host`), mirroring IDM's `com.tonec.idm`
+  messaging host (`com.downloadturbo.host`), mirroring IDM's `com.tonec.idm`
   architecture we observed in `IDMMsgHost.json`. ✅ implemented:
   `host/` crate + `extension/` + `scripts/install-native-host.ps1`.
 - **Level 4** — Optional WFP callout driver (Windows) for catching downloads

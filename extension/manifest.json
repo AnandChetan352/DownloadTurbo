@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "turbo-dl Integration",
+  "name": "DownloadTurbo Integration",
   "version": "0.1.0",
-  "description": "Hands browser downloads to the turbo-dl accelerator.",
+  "description": "Hands browser downloads to the DownloadTurbo accelerator.",
   "permissions": ["downloads", "contextMenus", "storage", "nativeMessaging"],
   "background": {
     "service_worker": "background.js"
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "turbo-dl@turbo-dl.local",
+      "id": "downloadturbo@downloadturbo.local",
       "strict_min_version": "109.0"
     }
   },

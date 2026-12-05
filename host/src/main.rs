@@ -1,9 +1,9 @@
-//! turbo-dl native messaging host.
+//! DownloadTurbo native messaging host.
 //!
 //! Chrome/Firefox spawn this binary as a stdio subprocess. Browser messages
 //! use native-messaging framing: a 4-byte little-endian length followed by a
 //! UTF-8 JSON payload. This host forwards each JSON payload as a line to the
-//! running turbo-dl app over loopback TCP (127.0.0.1:47831) and frames the
+//! running DownloadTurbo app over loopback TCP (127.0.0.1:47831) and frames the
 //! app's JSON-line response back to the browser.
 
 use std::io::{self, Read, Write};
@@ -75,9 +75,9 @@ fn forward(payload: &[u8]) -> Vec<u8> {
 
     match result {
         Ok(resp) if !resp.is_empty() => resp,
-        Ok(_) => app_error("empty response from turbo-dl app"),
+        Ok(_) => app_error("empty response from DownloadTurbo app"),
         Err(e) => app_error(&format!(
-            "turbo-dl app is not running or unreachable at {APP_ADDR}: {e}"
+            "DownloadTurbo app is not running or unreachable at {APP_ADDR}: {e}"
         )),
     }
 }

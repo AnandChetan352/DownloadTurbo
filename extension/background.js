@@ -1,11 +1,11 @@
-// turbo-dl browser extension (MV3).
+// DownloadTurbo browser extension (MV3).
 //
 // Captures downloads started in the browser and hands the URL to the
-// turbo-dl desktop app through the native messaging host
-// (com.turbodl.host), then cancels the browser's own download so the
+// DownloadTurbo desktop app through the native messaging host
+// (com.downloadturbo.host), then cancels the browser's own download so the
 // accelerator handles it instead.
 
-const HOST = "com.turbodl.host";
+const HOST = "com.downloadturbo.host";
 
 let port = null;
 let settings = null;
@@ -16,15 +16,15 @@ function connect() {
     wirePort(port);
     port.onDisconnect.addListener(() => {
       const err = chrome.runtime.lastError;
-      console.warn("turbo-dl native port disconnected:", err && err.message);
+      console.warn("DownloadTurbo native port disconnected:", err && err.message);
       port = null;
       // Retry a few times; the app may simply not be running yet.
       setTimeout(connect, 5000);
     });
     refreshSettings();
-    console.log("turbo-dl native port connected");
+    console.log("DownloadTurbo native port connected");
   } catch (e) {
-    console.warn("turbo-dl connectNative failed:", e);
+    console.warn("DownloadTurbo connectNative failed:", e);
     setTimeout(connect, 5000);
   }
 }
@@ -111,10 +111,10 @@ function passesFilter(url) {
 async function handToTurboDl(url) {
   const resp = await send({ op: "download", url });
   if (resp && resp.ok) {
-    console.log("turbo-dl accepted", url, "->", resp.id);
+    console.log("DownloadTurbo accepted", url, "->", resp.id);
     return true;
   }
-  console.warn("turbo-dl refused", url, resp);
+  console.warn("DownloadTurbo refused", url, resp);
   return false;
 }
 
@@ -125,12 +125,12 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (!passesFilter(url)) return;
 
   if (!(await ensurePort())) {
-    console.warn("turbo-dl: native host unavailable, leaving download to browser");
+    console.warn("DownloadTurbo: native host unavailable, leaving download to browser");
     return;
   }
   const ok = await handToTurboDl(url);
   if (ok) {
-    // Stop the browser's own download; turbo-dl takes over.
+    // Stop the browser's own download; DownloadTurbo takes over.
     try {
       await chrome.downloads.cancel(item.id);
       await chrome.downloads.erase({ id: item.id });
@@ -138,17 +138,17 @@ chrome.downloads.onCreated.addListener(async (item) => {
   }
 });
 
-// ---- manual: right-click a link -> "Download with turbo-dl" ----
+// ---- manual: right-click a link -> "Download with DownloadTurbo" ----
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
-    id: "turbo-dl-link",
-    title: "Download with turbo-dl",
+    id: "downloadturbo-link",
+    title: "Download with DownloadTurbo",
     contexts: ["link"],
   });
 });
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
-  if (info.menuItemId === "turbo-dl-link" && info.linkUrl) {
+  if (info.menuItemId === "downloadturbo-link" && info.linkUrl) {
     await handToTurboDl(info.linkUrl);
   }
 });

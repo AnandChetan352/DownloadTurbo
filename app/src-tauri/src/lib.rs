@@ -9,15 +9,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
 /// Loopback port the native-messaging host uses to reach a running app.
 pub const IPC_ADDR: &str = "127.0.0.1:47831";
 
+struct PendingDownload {
+    url: String,
+    dir: Option<String>,
+}
+
 struct AppState {
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     outputs: Mutex<HashMap<String, PathBuf>>,
+    pending: Mutex<HashMap<String, PendingDownload>>,
     counter: AtomicU64,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
@@ -27,7 +33,7 @@ impl AppState {
     fn load() -> Self {
         let dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("turbo-dl");
+            .join("downloadturbo");
         let path = dir.join("settings.json");
         let settings = std::fs::read_to_string(&path)
             .ok()
@@ -37,6 +43,7 @@ impl AppState {
         Self {
             cancels: Mutex::new(HashMap::new()),
             outputs: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             settings: Mutex::new(settings),
             settings_path: path,
@@ -107,6 +114,41 @@ fn guess_filename(url: &str) -> String {
         .unwrap_or_else(|| "download.bin".to_string())
 }
 
+/// File-type category folder, IDM-style. Keeps the download root tidy.
+fn category_for(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "iso" | "img" | "vmdk" | "daa" | "nrg" => "Disk Images",
+        "exe" | "msi" | "msp" | "appx" | "msix" | "dmg" | "pkg" | "deb" | "rpm"
+        | "apk" | "xapk" | "appimage" | "flatpak" | "run" => "Apps & Installers",
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "ts"
+        | "m2ts" | "3gp" | "mpg" | "mpeg" => "Videos",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "aiff"
+        | "aif" => "Music",
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "tif" | "tiff"
+        | "ico" | "heic" | "heif" | "raw" | "cr2" | "nef" | "arw" => "Images",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "jar"
+        | "war" | "ear" | "cab" => "Archives",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods"
+        | "odp" | "txt" | "md" | "rtf" | "csv" | "epub" | "mobi" => "Documents",
+        _ => "Other",
+    }
+}
+
+/// Default root: <system Downloads>/DownloadTurbo, with per-type subfolders.
+fn auto_download_dir(settings: &Settings, filename: &str) -> PathBuf {
+    let root = settings.download_dir.clone().unwrap_or_else(|| {
+        dirs::download_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("DownloadTurbo")
+    });
+    root.join(category_for(filename)).join(filename)
+}
+
 fn resolve_output(url: &str, output: Option<String>, settings: &Settings) -> PathBuf {
     if let Some(o) = output {
         let p = PathBuf::from(o);
@@ -116,11 +158,7 @@ fn resolve_output(url: &str, output: Option<String>, settings: &Settings) -> Pat
         return p;
     }
     let name = guess_filename(url);
-    settings
-        .download_dir
-        .clone()
-        .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")))
-        .join(name)
+    auto_download_dir(settings, &name)
 }
 
 /// Core: spawn a download task. Returns its id. Shared by the Tauri command
@@ -162,7 +200,7 @@ fn spawn_download(
             connections: conns,
         },
     );
-    notify(&app, "turbo-dl", &format!("Downloading {file_name}"));
+    notify(&app, "DownloadTurbo", &format!("Downloading {file_name}"));
 
     // Probe up-front so progress events carry a total size.
     let url_probe = url.clone();
@@ -227,9 +265,9 @@ fn spawn_download(
             },
         );
         if ok {
-            notify(&app2, "turbo-dl", &format!("Download complete: {file_name}"));
+            notify(&app2, "DownloadTurbo", &format!("Download complete: {file_name}"));
         } else if !cancelled {
-            notify(&app2, "turbo-dl", &format!("Download failed: {file_name}"));
+            notify(&app2, "DownloadTurbo", &format!("Download failed: {file_name}"));
         }
     });
 
@@ -314,6 +352,156 @@ fn remove_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), St
     Ok(())
 }
 
+/// Register a browser-captured download as pending user approval and pop the
+/// capture window. Auto-starts after PENDING_TIMEOUT so a missed popup never
+/// silently loses the download.
+const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn register_pending(
+    app: AppHandle,
+    state: Arc<AppState>,
+    url: String,
+    output: Option<String>,
+    connections: Option<usize>,
+) -> Result<String, String> {
+    let id = next_id(&state);
+    let name = guess_filename(&url);
+    state
+        .pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(
+            id.clone(),
+            PendingDownload {
+                url: url.clone(),
+                dir: output,
+            },
+        );
+    let _ = app.emit(
+        "dl-pending",
+        serde_json::json!({"id": id, "name": name, "url": url}),
+    );
+    show_capture_window(&app);
+
+    // Auto-approve if the user never interacts with the popup.
+    let app_t = app.clone();
+    let state_t = state.clone();
+    let id_t = id.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(PENDING_TIMEOUT).await;
+        if let Ok(mut map) = state_t.pending.lock() {
+            if let Some(p) = map.remove(&id_t) {
+                drop(map);
+                let _ = spawn_download(
+                    app_t.clone(),
+                    state_t.clone(),
+                    p.url,
+                    p.dir,
+                    connections,
+                );
+                if state_t.pending.lock().map(|m| m.is_empty()).unwrap_or(true) {
+                    hide_capture_window(&app_t);
+                }
+            }
+        }
+    });
+    Ok(id)
+}
+
+fn pending_list(state: &Arc<AppState>) -> Result<Vec<serde_json::Value>, String> {
+    let map = state.pending.lock().map_err(|e| e.to_string())?;
+    Ok(map
+        .iter()
+        .map(|(id, p)| {
+            serde_json::json!({
+                "id": id,
+                "name": guess_filename(&p.url),
+                "url": p.url,
+                "dir": p.dir,
+            })
+        })
+        .collect())
+}
+
+fn show_capture_window(app: &AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("capture") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn hide_capture_window(app: &AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("capture") {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+fn list_pending(state: State<'_, Arc<AppState>>) -> Result<Vec<serde_json::Value>, String> {
+    pending_list(state.inner())
+}
+
+#[tauri::command]
+fn approve_download(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let p = state
+        .pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&id)
+        .ok_or_else(|| format!("no pending download {id}"))?;
+    spawn_download(app.clone(), state.inner().clone(), p.url, p.dir, None)?;
+    if state.pending.lock().map(|m| m.is_empty()).unwrap_or(true) {
+        hide_capture_window(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_pending_dir(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    dir: Option<String>,
+) -> Result<(), String> {
+    {
+        let mut map = state.pending.lock().map_err(|e| e.to_string())?;
+        let p = map.get_mut(&id).ok_or_else(|| format!("no pending download {id}"))?;
+        p.dir = dir;
+    }
+    let _ = app.emit("dl-pending", serde_json::json!({"refresh": true}));
+    Ok(())
+}
+
+#[tauri::command]
+fn reject_download(app: AppHandle, state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    state
+        .pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&id);
+    let _ = app.emit("dl-pending-removed", serde_json::json!({"id": id}));
+    if state.pending.lock().map(|m| m.is_empty()).unwrap_or(true) {
+        hide_capture_window(&app);
+    }
+    Ok(())
+}
+
+/// Native folder picker for "Change directory" in the capture popup.
+#[tauri::command]
+async fn pick_directory() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new().pick_folder().map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 // ---------------- loopback IPC (native messaging host -> app) ----------------
 
 #[derive(Debug, Deserialize)]
@@ -355,8 +543,8 @@ async fn handle_ipc(
                 serde_json::json!({"ok": true, "allowed": allowed})
             }
             Ok(IpcRequest::Download { url, output, connections }) => {
-                match spawn_download(app.clone(), state.clone(), url, output, connections) {
-                    Ok(id) => serde_json::json!({"ok": true, "id": id}),
+                match register_pending(app.clone(), state.clone(), url, output, connections) {
+                    Ok(id) => serde_json::json!({"ok": true, "pending": true, "id": id}),
                     Err(e) => serde_json::json!({"ok": false, "error": e}),
                 }
             }
@@ -377,7 +565,7 @@ fn spawn_ipc_server(app: AppHandle, state: Arc<AppState>) {
         let listener = match tokio::net::TcpListener::bind(IPC_ADDR).await {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("turbo-dl IPC: cannot bind {IPC_ADDR}: {e}");
+                eprintln!("DownloadTurbo IPC: cannot bind {IPC_ADDR}: {e}");
                 return;
             }
         };
@@ -403,6 +591,16 @@ pub fn run() {
         .manage(state.clone())
         .setup(move |app| {
             spawn_ipc_server(app.handle().clone(), state.clone());
+            // Capture popup: hide instead of destroy when the user closes it.
+            if let Some(w) = app.get_webview_window("capture") {
+                let w2 = w.clone();
+                w.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = w2.hide();
+                    }
+                });
+            }
             // Best-effort: register browser integration on first run.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -419,8 +617,13 @@ pub fn run() {
             reveal_download,
             reveal_path,
             install_native_host,
-            remove_download
+            remove_download,
+            list_pending,
+            approve_download,
+            reject_download,
+            set_pending_dir,
+            pick_directory
         ])
         .run(tauri::generate_context!())
-        .expect("error while running turbo-dl");
+        .expect("error while running DownloadTurbo");
 }
