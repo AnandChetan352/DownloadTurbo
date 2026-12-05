@@ -35,11 +35,16 @@ fn normalize_path(p: &Path) -> PathBuf {
 }
 
 /// Chromium derives an unpacked extension's ID from the SHA-256 of its
-/// absolute path: first 16 bytes -> 32 hex chars -> each digit mapped to
-/// 'a'..'p'. We install to a fixed location so the ID is deterministic.
+/// absolute path encoded as UTF-16LE: first 16 bytes -> 32 hex chars ->
+/// each digit mapped to 'a'..'p'. We install to a fixed location so the ID
+/// is deterministic. (Verified against Chrome's actual assignment.)
 pub fn chrome_extension_id(extension_dir: &Path) -> String {
     let normalized = extension_dir.to_string_lossy().replace('/', "\\");
-    let hash = Sha256::digest(normalized.as_bytes());
+    let mut bytes = Vec::with_capacity(normalized.len() * 2);
+    for u in normalized.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let hash = Sha256::digest(&bytes);
     let mut id = String::with_capacity(32);
     for byte in hash.iter().take(16) {
         id.push((b'a' + (byte >> 4)) as char);
