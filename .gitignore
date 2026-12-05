@@ -27,3 +27,5 @@ rustc-ice-*.txt
 *.tdl-part-*
 *.tdl-meta.json
 *.tdl-tmp
+*.pem
+secrets/

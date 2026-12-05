@@ -118,6 +118,32 @@
   </div>
 
   <div class="field">
+    <label>Browser capture</label>
+    <div class="radio-row" style="margin-bottom:8px">
+      <label><input type="radio" name="cap-mode" value="ask_every_time" checked /> Ask every time</label>
+      <label><input type="radio" name="cap-mode" value="always_accelerate" /> Always accelerate</label>
+    </div>
+    <label style="display:flex;gap:8px;align-items:center;font-weight:400">
+      <input type="checkbox" id="s-browser-capture" checked /> Capture downloads from browsers
+    </label>
+    <div class="hint">"Ask every time" shows the popup and waits for Start/Cancel. "Always accelerate" starts immediately. If you cancel, the browser keeps its own download — nothing is lost.</div>
+  </div>
+
+  <div class="field">
+    <label style="display:flex;gap:8px;align-items:center;font-weight:400">
+      <input type="checkbox" id="s-autostart" checked /> Launch at login
+    </label>
+    <div class="hint">Keeps DownloadTurbo running so browser captures always have an app to reach.</div>
+  </div>
+
+  <div class="field">
+    <label>Maintenance</label>
+    <button id="s-sweep" class="ghost">Clean leftover part files</button>
+    <div class="hint">Deletes orphaned <code>.tdl-part-*</code>/<code>.tdl-meta.json</code>/<code>.tdl-tmp</code> files in the download folder. Active and paused downloads keep their parts for resume.</div>
+    <div id="sweep-msg" class="hint"></div>
+  </div>
+
+  <div class="field">
     <label>Browser integration</label>
     <div id="bi-status" class="hint" style="margin-bottom:8px">Not checked yet.</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -305,6 +331,10 @@ async function loadSettings() {
   document.querySelector(`input[name=ft-mode][value=${mode}]`).checked = true;
   el("ext-list").value = (s.file_filter?.extensions || []).join("\n");
   el("s-min").value = Math.round((s.min_size_bytes || 0) / 1048576);
+  const cap = s.capture_mode || "ask_every_time";
+  document.querySelector(`input[name=cap-mode][value=${cap}]`).checked = true;
+  el("s-browser-capture").checked = s.browser_capture_enabled !== false;
+  el("s-autostart").checked = s.launch_at_login !== false;
 }
 
 el("save").onclick = async () => {
@@ -316,6 +346,9 @@ el("save").onclick = async () => {
     connections: parseInt(el("s-conns").value, 10) || 8,
     file_filter: { mode, extensions: exts },
     min_size_bytes: (parseInt(el("s-min").value, 10) || 0) * 1048576,
+    capture_mode: document.querySelector("input[name=cap-mode]:checked").value,
+    browser_capture_enabled: el("s-browser-capture").checked,
+    launch_at_login: el("s-autostart").checked,
   };
   try {
     await invoke("save_settings", { settings });
@@ -342,6 +375,13 @@ el("bi-open").onclick = async () => {
   const dir = lastInstall?.extension_dir;
   if (dir) await invoke("reveal_path", { path: dir });
   else el("bi-status").textContent = "Run Install first.";
+};
+el("s-sweep").onclick = async () => {
+  el("sweep-msg").textContent = "Cleaning…";
+  try {
+    const n = await invoke("sweep_residues");
+    el("sweep-msg").textContent = n > 0 ? `Removed ${n} leftover file(s).` : "Nothing to clean.";
+  } catch (e) { el("sweep-msg").textContent = "Failed: " + e; }
 };
 
 renderEmpty();

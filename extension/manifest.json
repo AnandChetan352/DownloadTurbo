@@ -1,12 +1,20 @@
 {
   "manifest_version": 3,
   "name": "DownloadTurbo Integration",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Hands browser downloads to the DownloadTurbo accelerator.",
   "permissions": ["downloads", "contextMenus", "storage", "nativeMessaging"],
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
   "browser_specific_settings": {
     "gecko": {
       "id": "downloadturbo@downloadturbo.local",

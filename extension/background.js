@@ -2,10 +2,18 @@
 //
 // Captures downloads started in the browser and hands the URL to the
 // DownloadTurbo desktop app through the native messaging host
-// (com.downloadturbo.host), then cancels the browser's own download so the
-// accelerator handles it instead.
+// (com.downloadturbo.host). Three capture paths:
+//   1. chrome.downloads.onCreated  — browser-initiated downloads
+//   2. content script click capture — links that would navigate/render
+//   3. context menu                — manual "Download with DownloadTurbo"
+//
+// For path 1 the browser's own download is PAUSED while the app decides;
+// it is only cancelled once turbo-dl actually starts, and resumed if the
+// user rejects — so a declined capture never loses the file.
 
 const HOST = "com.downloadturbo.host";
+const STATUS_POLL_MS = 1000;
+const STATUS_TIMEOUT_MS = 10 * 60 * 1000;
 
 let port = null;
 let settings = null;
@@ -98,6 +106,7 @@ function extOf(url) {
 }
 
 function passesFilter(url) {
+  if (settings && settings.browser_capture_enabled === false) return false;
   if (!settings || !settings.file_filter) return true;
   const f = settings.file_filter;
   const mode = f.mode || "all";
@@ -108,13 +117,47 @@ function passesFilter(url) {
   return mode === "include" ? !!hit : !hit;
 }
 
-async function handToTurboDl(url) {
+// Ask the app what happened to a pending capture id.
+async function pendingStatus(id) {
+  const resp = await send({ op: "pending_status", id });
+  return resp && resp.ok ? resp.state : "gone";
+}
+
+// Pause the browser's copy, hand the URL to turbo-dl, then watch the
+// outcome: started -> erase browser copy; rejected/gone/timeout -> resume.
+async function handOffDownload(url, browserItemId) {
   const resp = await send({ op: "download", url });
-  if (resp && resp.ok) {
-    console.log("DownloadTurbo accepted", url, "->", resp.id);
-    return true;
+  if (!resp || !resp.ok || !resp.id) {
+    console.warn("DownloadTurbo refused", url, resp);
+    return false;
   }
-  console.warn("DownloadTurbo refused", url, resp);
+  console.log("DownloadTurbo accepted", url, "->", resp.id);
+
+  const deadline = Date.now() + STATUS_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, STATUS_POLL_MS));
+    const state = await pendingStatus(resp.id);
+    if (state === "started") {
+      if (browserItemId != null) {
+        try {
+          await chrome.downloads.cancel(browserItemId);
+          await chrome.downloads.erase({ id: browserItemId });
+        } catch (e) { /* already finished or gone */ }
+      }
+      return true;
+    }
+    if (state === "rejected" || state === "gone") {
+      if (browserItemId != null) {
+        try { await chrome.downloads.resume(browserItemId); } catch (e) { /* noop */ }
+      }
+      return false;
+    }
+    // "pending" — keep waiting for the user.
+  }
+  // Timed out waiting for a decision: give the file back to the browser.
+  if (browserItemId != null) {
+    try { await chrome.downloads.resume(browserItemId); } catch (e) { /* noop */ }
+  }
   return false;
 }
 
@@ -128,13 +171,35 @@ chrome.downloads.onCreated.addListener(async (item) => {
     console.warn("DownloadTurbo: native host unavailable, leaving download to browser");
     return;
   }
-  const ok = await handToTurboDl(url);
-  if (ok) {
-    // Stop the browser's own download; DownloadTurbo takes over.
-    try {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.erase({ id: item.id });
-    } catch (e) { /* already finished or gone */ }
+  // Pause first so the browser doesn't race ahead while the app decides.
+  try { await chrome.downloads.pause(item.id); } catch (e) { /* may already be done */ }
+  const ok = await handOffDownload(url, item.id);
+  if (!ok) {
+    // handOffDownload already resumed on reject/timeout; if the app
+    // refused outright the download may still be paused — resume it.
+    try { await chrome.downloads.resume(item.id); } catch (e) { /* noop */ }
+  }
+});
+
+// ---- click capture: content script forwards candidate link clicks ----
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.type === "capture-click" && msg.url) {
+    (async () => {
+      const url = msg.url;
+      if (!/^https?:/i.test(url) || !passesFilter(url)) {
+        sendResponse({ handled: false });
+        return;
+      }
+      if (!(await ensurePort())) {
+        sendResponse({ handled: false });
+        return;
+      }
+      const resp = await send({ op: "download", url });
+      // The app accepted it into the pending queue (or auto-started).
+      // "handled" means: don't let the browser navigate to the file.
+      sendResponse({ handled: !!(resp && resp.ok && resp.id) });
+    })();
+    return true; // async response
   }
 });
 
@@ -149,7 +214,7 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
   if (info.menuItemId === "downloadturbo-link" && info.linkUrl) {
-    await handToTurboDl(info.linkUrl);
+    await handOffDownload(info.linkUrl, null);
   }
 });
 

@@ -1,4 +1,60 @@
-# Distribution & Code Signing
+# Distribution & Browser Integration
+
+How DownloadTurbo is packaged, how the browser extension is distributed
+and auto-installed, and how to sign the app binaries.
+
+## Browser extension distribution (the important part)
+
+The extension is **never loaded unpacked** in production. It ships as a
+signed **CRX** inside the installers and is force-installed into Chromium
+browsers via the `ExtensionInstallForcelist` enterprise policy.
+
+### One-time key ceremony (already done on the dev machine)
+
+```
+node scripts/gen-extension-key.js   # creates secrets/downloadturbo-extension.pem
+                                    # + extension/browser-ids.json (committed)
+node scripts/pack-extension.js      # -> extension/downloadturbo-extension.crx
+```
+
+- `secrets/downloadturbo-extension.pem` — **the trust root**. PKCS#8 RSA
+  private key, gitignored. Back it up in a password manager AND set the
+  GitHub secret `DOWNLOADTURBO_PEM_B64` (base64 of the file) so CI can
+  re-pack. Losing it = new extension ID = every user reinstalls.
+- `extension/browser-ids.json` — public IDs (`crx_id`, later `store_id`,
+  `firefox_xpi_url`). Committed.
+- `extension/downloadturbo-extension.crx` — build artifact, committed so
+  builds work without the key; CI re-packs when the secret exists.
+
+### How auto-install works
+
+- MSI: WiX fragment (`installer/downloadturbo.wxs`) runs
+  `downloadturbo.exe --install-policies` (elevated) after InstallFiles →
+  writes `HKLM\SOFTWARE\Policies\<browser>\ExtensionInstallForcelist`.
+- NSIS: `installer/hooks.nsh` runs the same command post-install.
+- App first-run `install_native_host` also writes the **HKCU** variant as
+  a fallback for per-user installs.
+- The policy value is `<extension-id>;<update-url>`; until the Chrome Web
+  Store listing exists the update URL is a `file:///` pointer to
+  `%LOCALAPPDATA%\downloadturbo\extensions\update.xml`, which the app
+  regenerates on every launch pointing at the CRX shipped in the install
+  dir. After CWS approval, set `store_id` in `browser-ids.json` and the
+  policy switches to `https://clients2.google.com/service/update2/crx`.
+- Firefox: requires a signed XPI → AMO *self-distributed* (unlisted)
+  listing; set `firefox_xpi_url` and the app writes
+  `HKLM\SOFTWARE\Policies\Mozilla\Firefox\Extensions\Install`. Until then
+  Firefox stays manual (`about:debugging` → load temporary add-on).
+
+### Uninstall
+
+`downloadturbo.exe --uninstall-hook` runs before file removal (MSI custom
+action / NSIS pre-uninstall hook) and deletes: forcelist policies (HKCU +
+HKLM, all browsers), Firefox policy entries, all native-messaging
+manifests + registry keys, `%LOCALAPPDATA%\downloadturbo`,
+`%APPDATA%\downloadturbo`, and every `.tdl-*` residue under
+`~/Downloads/DownloadTurbo`. Completed downloads are kept.
+
+## Code signing the app binaries
 
 How to package turbo-dl for Windows / macOS / Linux, and how to sign the
 artifacts so users don't see SmartScreen / Gatekeeper warnings.

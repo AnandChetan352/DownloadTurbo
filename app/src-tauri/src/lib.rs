@@ -1,4 +1,4 @@
-mod integration;
+pub mod integration;
 mod settings;
 
 use settings::Settings;
@@ -10,19 +10,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_notification::NotificationExt;
 
 /// Loopback port the native-messaging host uses to reach a running app.
 pub const IPC_ADDR: &str = "127.0.0.1:47831";
 
+/// How long a resolved pending entry stays queryable so the extension's
+/// status poll learns the outcome before the tombstone is dropped.
+const PENDING_TOMBSTONE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingState {
+    Pending,
+    Started,
+    Rejected,
+}
+
 struct PendingDownload {
     url: String,
     dir: Option<String>,
+    state: PendingState,
+    resolved_at: Option<std::time::Instant>,
 }
 
 struct AppState {
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     outputs: Mutex<HashMap<String, PathBuf>>,
+    /// id -> url for every spawned download (dedupe of repeat captures).
+    urls: Mutex<HashMap<String, String>>,
     pending: Mutex<HashMap<String, PendingDownload>>,
     counter: AtomicU64,
     settings: Mutex<Settings>,
@@ -43,6 +60,7 @@ impl AppState {
         Self {
             cancels: Mutex::new(HashMap::new()),
             outputs: Mutex::new(HashMap::new()),
+            urls: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             settings: Mutex::new(settings),
@@ -161,8 +179,41 @@ fn resolve_output(url: &str, output: Option<String>, settings: &Settings) -> Pat
     auto_download_dir(settings, &name)
 }
 
+/// Normalize a URL for dedupe: trim, drop fragment, unify trailing slash.
+fn normalize_url(url: &str) -> String {
+    let u = url.trim();
+    match url::Url::parse(u) {
+        Ok(mut p) => {
+            p.set_fragment(None);
+            let s = p.to_string();
+            s.strip_suffix('/').map(|x| x.to_string()).unwrap_or(s)
+        }
+        Err(_) => u.to_string(),
+    }
+}
+
+/// Is this URL already queued (pending or actively downloading)?
+fn find_by_url(state: &AppState, url: &str) -> Option<String> {
+    let want = normalize_url(url);
+    if let Ok(map) = state.pending.lock() {
+        for (id, p) in map.iter() {
+            if p.state == PendingState::Pending && normalize_url(&p.url) == want {
+                return Some(id.clone());
+            }
+        }
+    }
+    if let Ok(map) = state.urls.lock() {
+        for (id, u) in map.iter() {
+            if normalize_url(u) == want {
+                return Some(id.clone());
+            }
+        }
+    }
+    None
+}
+
 /// Core: spawn a download task. Returns its id. Shared by the Tauri command
-/// and the loopback IPC server.
+/// and the loopback IPC server. Repeat URLs return the existing download id.
 fn spawn_download(
     app: AppHandle,
     state: Arc<AppState>,
@@ -170,6 +221,9 @@ fn spawn_download(
     output: Option<String>,
     connections: Option<usize>,
 ) -> Result<String, String> {
+    if let Some(existing) = find_by_url(&state, &url) {
+        return Ok(existing);
+    }
     let settings = state.get_settings();
     let conns = connections.unwrap_or(settings.connections).max(1);
     let out_path = resolve_output(&url, output, &settings);
@@ -186,6 +240,11 @@ fn spawn_download(
         .lock()
         .map_err(|e| e.to_string())?
         .insert(id.clone(), out_path.clone());
+    state
+        .urls
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id.clone(), url.clone());
 
     let file_name = out_path
         .file_name()
@@ -255,6 +314,12 @@ fn spawn_download(
             }
         };
 
+        // URL dedupe only applies while the transfer is live — a completed
+        // download may be added again later (e.g. re-download).
+        if let Ok(mut map) = app2.state::<Arc<AppState>>().urls.lock() {
+            map.remove(&id2);
+        }
+
         let _ = app2.emit(
             "dl-done",
             DoneEvent {
@@ -280,8 +345,16 @@ fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, Arc<AppState>>, settings: Settings) -> Result<(), String> {
-    state.save_settings(&settings)
+fn save_settings(app: AppHandle, state: State<'_, Arc<AppState>>, settings: Settings) -> Result<(), String> {
+    state.save_settings(&settings)?;
+    // Keep the OS autostart entry in sync with the setting.
+    let auto = app.autolaunch();
+    if settings.launch_at_login {
+        let _ = auto.enable();
+    } else {
+        let _ = auto.disable();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -351,6 +424,82 @@ fn cleanup_artifacts(output: &Path) {
     }
 }
 
+/// Root directory all categorized downloads live under.
+fn download_root(settings: &Settings) -> PathBuf {
+    settings.download_dir.clone().unwrap_or_else(|| {
+        dirs::download_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("DownloadTurbo")
+    })
+}
+
+/// Recursively delete `*.tdl-tmp` assembly leftovers under `root` (depth-capped).
+/// `.tdl-tmp` files are never resumable, so they are always safe to remove.
+fn sweep_tmp_files(dir: &Path, depth: usize) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let mut removed = 0;
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            removed += sweep_tmp_files(&p, depth + 1);
+        } else if p.file_name()
+            .map(|n| n.to_string_lossy().ends_with(".tdl-tmp"))
+            .unwrap_or(false)
+        {
+            if std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Delete `.tdl-*` artifacts whose owning download is no longer tracked
+/// (i.e. not in the active outputs map — covers removed/orphaned downloads
+/// while preserving parts of paused-but-tracked downloads for resume).
+fn sweep_orphaned_artifacts(root: &Path, active: &HashMap<String, PathBuf>) -> usize {
+    fn walk(dir: &Path, depth: usize, active: &HashMap<String, PathBuf>, removed: &mut usize) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, depth + 1, active, removed);
+                continue;
+            }
+            let Some(fname) = p.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+            // Artifact names look like "<final>.tdl-part-N" / ".tdl-meta.json" / ".tdl-tmp".
+            let Some(base) = fname
+                .find(".tdl-")
+                .map(|i| fname[..i].to_string())
+                .filter(|b| !b.is_empty())
+            else { continue };
+            let base_path = p.with_file_name(&base);
+            let tracked = active.values().any(|out| out == &base_path);
+            if !tracked && std::fs::remove_file(&p).is_ok() {
+                *removed += 1;
+            }
+        }
+    }
+    let mut removed = 0;
+    walk(root, 0, active, &mut removed);
+    removed
+}
+
+#[tauri::command]
+fn sweep_residues(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
+    let settings = state.get_settings();
+    let root = download_root(&settings);
+    let active = state.outputs.lock().map_err(|e| e.to_string())?.clone();
+    let n = sweep_orphaned_artifacts(&root, &active);
+    Ok(n)
+}
+
 #[tauri::command]
 fn remove_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     if let Some(out) = state
@@ -366,14 +515,18 @@ fn remove_download(state: State<'_, Arc<AppState>>, id: String) -> Result<(), St
         .lock()
         .map_err(|e| e.to_string())?
         .remove(&id);
+    state
+        .urls
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&id);
     Ok(())
 }
 
-/// Register a browser-captured download as pending user approval and pop the
-/// capture window. Auto-starts after PENDING_TIMEOUT so a missed popup never
-/// silently loses the download.
-const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
+/// Register a browser-captured download. In `AlwaysAccelerate` mode it starts
+/// immediately; in `AskEveryTime` mode it waits in the popup until the user
+/// acts — there is no auto-start, so nothing is ever silently downloaded.
+/// Repeat captures of the same URL return the existing pending/active id.
 fn register_pending(
     app: AppHandle,
     state: Arc<AppState>,
@@ -381,6 +534,15 @@ fn register_pending(
     output: Option<String>,
     connections: Option<usize>,
 ) -> Result<String, String> {
+    if let Some(existing) = find_by_url(&state, &url) {
+        return Ok(existing);
+    }
+
+    let auto = state.get_settings().capture_mode == settings::CaptureMode::AlwaysAccelerate;
+    if auto {
+        return spawn_download(app, state, url, output, connections);
+    }
+
     let id = next_id(&state);
     let name = guess_filename(&url);
     state
@@ -392,6 +554,8 @@ fn register_pending(
             PendingDownload {
                 url: url.clone(),
                 dir: output,
+                state: PendingState::Pending,
+                resolved_at: None,
             },
         );
     let _ = app.emit(
@@ -399,36 +563,27 @@ fn register_pending(
         serde_json::json!({"id": id, "name": name, "url": url}),
     );
     show_capture_window(&app);
-
-    // Auto-approve if the user never interacts with the popup.
-    let app_t = app.clone();
-    let state_t = state.clone();
-    let id_t = id.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(PENDING_TIMEOUT).await;
-        if let Ok(mut map) = state_t.pending.lock() {
-            if let Some(p) = map.remove(&id_t) {
-                drop(map);
-                let _ = spawn_download(
-                    app_t.clone(),
-                    state_t.clone(),
-                    p.url,
-                    p.dir,
-                    connections,
-                );
-                if state_t.pending.lock().map(|m| m.is_empty()).unwrap_or(true) {
-                    hide_capture_window(&app_t);
-                }
-            }
-        }
-    });
     Ok(id)
 }
 
+/// Drop resolved tombstones older than PENDING_TOMBSTONE.
+fn gc_pending(state: &AppState) {
+    if let Ok(mut map) = state.pending.lock() {
+        map.retain(|_, p| {
+            p.state == PendingState::Pending
+                || p.resolved_at
+                    .map(|t| t.elapsed() < PENDING_TOMBSTONE)
+                    .unwrap_or(false)
+        });
+    }
+}
+
 fn pending_list(state: &Arc<AppState>) -> Result<Vec<serde_json::Value>, String> {
+    gc_pending(state);
     let map = state.pending.lock().map_err(|e| e.to_string())?;
     Ok(map
         .iter()
+        .filter(|(_, p)| p.state == PendingState::Pending)
         .map(|(id, p)| {
             serde_json::json!({
                 "id": id,
@@ -466,14 +621,25 @@ fn approve_download(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    let p = state
-        .pending
-        .lock()
-        .map_err(|e| e.to_string())?
-        .remove(&id)
-        .ok_or_else(|| format!("no pending download {id}"))?;
+    let p = {
+        let mut map = state.pending.lock().map_err(|e| e.to_string())?;
+        let p = map.get_mut(&id).ok_or_else(|| format!("no pending download {id}"))?;
+        if p.state != PendingState::Pending {
+            return Err(format!("pending download {id} already resolved"));
+        }
+        p.state = PendingState::Started;
+        p.resolved_at = Some(std::time::Instant::now());
+        PendingDownload {
+            url: p.url.clone(),
+            dir: p.dir.clone(),
+            state: p.state,
+            resolved_at: p.resolved_at,
+        }
+    };
     spawn_download(app.clone(), state.inner().clone(), p.url, p.dir, None)?;
-    if state.pending.lock().map(|m| m.is_empty()).unwrap_or(true) {
+    if state.pending.lock().map(|m| {
+        m.values().all(|e| e.state != PendingState::Pending)
+    }).unwrap_or(true) {
         hide_capture_window(&app);
     }
     Ok(())
@@ -497,13 +663,18 @@ fn set_pending_dir(
 
 #[tauri::command]
 fn reject_download(app: AppHandle, state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    state
-        .pending
-        .lock()
-        .map_err(|e| e.to_string())?
-        .remove(&id);
+    {
+        let mut map = state.pending.lock().map_err(|e| e.to_string())?;
+        let p = map.get_mut(&id).ok_or_else(|| format!("no pending download {id}"))?;
+        if p.state == PendingState::Pending {
+            p.state = PendingState::Rejected;
+            p.resolved_at = Some(std::time::Instant::now());
+        }
+    }
     let _ = app.emit("dl-pending-removed", serde_json::json!({"id": id}));
-    if state.pending.lock().map(|m| m.is_empty()).unwrap_or(true) {
+    if state.pending.lock().map(|m| {
+        m.values().all(|e| e.state != PendingState::Pending)
+    }).unwrap_or(true) {
         hide_capture_window(&app);
     }
     Ok(())
@@ -536,6 +707,9 @@ enum IpcRequest {
     Allows { url: String },
     /// Health check.
     Ping,
+    /// Poll the outcome of a pending capture so the extension knows whether
+    /// to cancel the browser's copy or let it resume.
+    PendingStatus { id: String },
 }
 
 fn settings_json(state: &AppState) -> serde_json::Value {
@@ -560,9 +734,35 @@ async fn handle_ipc(
                 serde_json::json!({"ok": true, "allowed": allowed})
             }
             Ok(IpcRequest::Download { url, output, connections }) => {
-                match register_pending(app.clone(), state.clone(), url, output, connections) {
-                    Ok(id) => serde_json::json!({"ok": true, "pending": true, "id": id}),
-                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                if !state.get_settings().browser_capture_enabled {
+                    serde_json::json!({"ok": false, "error": "browser capture disabled"})
+                } else {
+                    match register_pending(app.clone(), state.clone(), url, output, connections) {
+                        Ok(id) => serde_json::json!({"ok": true, "pending": true, "id": id}),
+                        Err(e) => serde_json::json!({"ok": false, "error": e}),
+                    }
+                }
+            }
+            Ok(IpcRequest::PendingStatus { id }) => {
+                gc_pending(&state);
+                let st = state.pending.lock().ok().and_then(|m| {
+                    m.get(&id).map(|p| match p.state {
+                        PendingState::Pending => "pending",
+                        PendingState::Started => "started",
+                        PendingState::Rejected => "rejected",
+                    })
+                });
+                // Auto-mode captures return the download id directly — it
+                // lives in `urls`, not `pending`.
+                let st = st.or_else(|| {
+                    state.urls.lock().ok().and_then(|m| {
+                        m.contains_key(&id).then_some("started")
+                    })
+                });
+                match st {
+                    Some(s) => serde_json::json!({"ok": true, "state": s}),
+                    // Unknown id: already gc'd or never ours — treat as gone.
+                    None => serde_json::json!({"ok": true, "state": "gone"}),
                 }
             }
             Err(e) => serde_json::json!({"ok": false, "error": format!("bad request: {e}")}),
@@ -604,10 +804,30 @@ pub fn run() {
     let state = Arc::new(AppState::load());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // Second launch: focus the existing window instead of fighting
+            // over the IPC port.
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .plugin(tauri_plugin_notification::init())
         .manage(state.clone())
         .setup(move |app| {
             spawn_ipc_server(app.handle().clone(), state.clone());
+            // Sweep orphaned .tdl-tmp assembly leftovers from previous runs.
+            {
+                let s = state.get_settings();
+                let root = download_root(&s);
+                tauri::async_runtime::spawn_blocking(move || {
+                    sweep_tmp_files(&root, 0);
+                });
+            }
             // Capture popup: hide instead of destroy when the user closes it.
             if let Some(w) = app.get_webview_window("capture") {
                 let w2 = w.clone();
@@ -639,7 +859,8 @@ pub fn run() {
             approve_download,
             reject_download,
             set_pending_dir,
-            pick_directory
+            pick_directory,
+            sweep_residues
         ])
         .run(tauri::generate_context!())
         .expect("error while running DownloadTurbo");

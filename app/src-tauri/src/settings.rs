@@ -38,6 +38,17 @@ impl Default for FileTypeFilter {
     }
 }
 
+/// What to do when the browser hands us a download.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    /// Show the capture popup and wait for the user (Start / Change dir / Cancel).
+    #[default]
+    AskEveryTime,
+    /// Start immediately without asking.
+    AlwaysAccelerate,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     /// Override download directory; null = OS default (~/Downloads etc.)
@@ -52,6 +63,20 @@ pub struct Settings {
     /// Minimum file size (bytes) for auto-capture; 0 = no minimum.
     #[serde(default)]
     pub min_size_bytes: u64,
+    /// How browser-captured downloads are handled.
+    #[serde(default)]
+    pub capture_mode: CaptureMode,
+    /// Master switch: if false, the extension is told to leave downloads to
+    /// the browser (the app still accepts manual/CLI downloads).
+    #[serde(default = "default_true")]
+    pub browser_capture_enabled: bool,
+    /// Launch at OS login so browser captures always have an app to reach.
+    #[serde(default = "default_true")]
+    pub launch_at_login: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_connections() -> usize {
@@ -65,6 +90,9 @@ impl Default for Settings {
             connections: default_connections(),
             file_filter: FileTypeFilter::default(),
             min_size_bytes: 0,
+            capture_mode: CaptureMode::default(),
+            browser_capture_enabled: true,
+            launch_at_login: true,
         }
     }
 }

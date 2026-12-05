@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  DownloadTurbo MSI custom actions.
+
+  Install:   run downloadturbo.exe with the install-policies flag after
+             files are laid down - writes HKLM ExtensionInstallForcelist
+             policies so every user of this machine gets the extension
+             force-installed.
+  Uninstall: run downloadturbo.exe with the uninstall-hook flag BEFORE
+             RemoveFiles - the exe still exists at that point and removes
+             policies, manifests, registry keys, app data and residues.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <CustomAction Id="DtInstallPolicies"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[INSTALLDIR]downloadturbo.exe&quot; --install-policies"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="DtUninstallHook"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[INSTALLDIR]downloadturbo.exe&quot; --uninstall-hook"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="DtInstallPolicies" After="InstallFiles" />
+      <Custom Action="DtUninstallHook" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>
