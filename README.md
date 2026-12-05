@@ -24,8 +24,8 @@ it multiplies it:
 |-------|-------|--------|
 | 1 | Core segmented engine (`engine/` crate) + CLI | ✅ done |
 | 2 | Tauri desktop app (`app/`) — queue UI, progress, speed, cancel | ✅ done (dev build verified) |
-| 3 | Browser extension + native messaging host | planned |
-| 4 | System integration (WFP/network interception, autostart, browser detection) | planned |
+| 3 | Settings + browser extension + native messaging host | ✅ done (dev verified) |
+| 4 | Packaged distribution + code signing | 📋 planned — see `docs/distribution.md` |
 
 ## Usage
 
@@ -84,7 +84,9 @@ cancellation. Downloads default to `~/Downloads` (OS download dir).
 - **Level 2** — Tauri desktop app: download queue, per-file speed graphs,
   pause/resume, category rules. Ships as `.msi` / `.dmg` / `.deb`+`.rpm`+AppImage.
 - **Level 3** — WebExtension (Chromium + Firefox) speaking to a native
-  messaging host (`com.turbo-dl.host`), mirroring IDM's `com.tonec.idm`
-  architecture we observed in `IDMMsgHost.json`.
+  messaging host (`com.turbodl.host`), mirroring IDM's `com.tonec.idm`
+  architecture we observed in `IDMMsgHost.json`. ✅ implemented:
+  `host/` crate + `extension/` + `scripts/install-native-host.ps1`.
 - **Level 4** — Optional WFP callout driver (Windows) for catching downloads
   from browsers without extensions; Linux equivalent via `nftables`/proxy.
+- **Distribution** — installers + code signing: `docs/distribution.md`.
